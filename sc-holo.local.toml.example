@@ -1,0 +1,6 @@
+# Copy this file to sc-holo.local.toml (gitignored) next to where you run sc-holo,
+# and paste the passphrase from Star Citizen:
+#   Options > Comms, FOIP, VR & Head Tracking > Game Telemetry Passphrase
+# (Game Telemetry must be set to Yes; Game Telemetry Actions can stay off.)
+# The SC_HOLO_PASSPHRASE environment variable, if set, takes precedence.
+passphrase = ""

@@ -1,0 +1,30 @@
+[package]
+name = "sc-holo"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Star Citizen ship hologram on a Looking Glass display via Bridge"
+
+[dependencies]
+anyhow = "1"
+ctm = { path = "../ctm" }
+gl = "0.14"
+glam = "0.30"
+glutin = "0.32"
+glutin-winit = "0.5"
+libloading = "0.8"
+png = "0.17"
+raw-window-handle = "0.6"
+winit = "0.30"
+windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader"] }
+# CIG's official telemetry SDK (Star Citizen Developer Terms and Licence, accepted 2026-12-18).
+# Pinned to the SDK release matching the game release; build needs `protoc` on PATH.
+sc-telemetry-client = { git = "https://github.com/cig-oss/starcitizen-sdk", tag = "sc-5.0.4" }
+sc-telemetry-proto = { git = "https://github.com/cig-oss/starcitizen-sdk", tag = "sc-5.0.4" }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+
+[dev-dependencies]
+# Fake game server for `cargo run --example mock_game`.
+sc-telemetry-mock = { git = "https://github.com/cig-oss/starcitizen-sdk", tag = "sc-5.0.4" }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal"] }

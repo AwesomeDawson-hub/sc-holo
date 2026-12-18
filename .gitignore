@@ -1,0 +1,33 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Secrets: telemetry passphrase and any local config holding it
+.env
+.env.*
+*.local.toml
+*.local.json
+config.local.*
+secrets/
+user.cfg
+
+# Recorded telemetry frames (may contain session data)
+*.frames.bin
+frames*.bin
+
+# Downloaded / generated ship models (CIG property: personal use only, never commit)
+/models/
+/assets/ships/
+*.ctm
+
+# Debug output
+/out/
+*.png
+!docs/**/*.png
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+sc-holo.log

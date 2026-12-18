@@ -1,0 +1,264 @@
+//! Live data from the game's telemetry service, through CIG's official
+//! `sc-telemetry-client` (connects, streams ~20 Hz, reconnects with backoff).
+//!
+//! The client runs on a small tokio runtime in its own thread. The render loop
+//! polls [`Telemetry::poll`] each tick and gets the newest [`Snapshot`] if one
+//! arrived since the last call. sc-holo only reads: it never triggers actions.
+//!
+//! The passphrase comes from the `SC_HOLO_PASSPHRASE` environment variable or
+//! from `sc-holo.local.toml` (gitignored). It is never logged.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use sc_telemetry_client::{stream, ConnectionStatus, Passphrase};
+use sc_telemetry_proto::v1::{vehicle_annunciator::AnnunciatorState, TelemetryStreamResponse};
+
+pub const DEFAULT_ADDR: &str = "127.0.0.1:2942";
+const PASSPHRASE_ENV: &str = "SC_HOLO_PASSPHRASE";
+pub const LOCAL_CONFIG: &str = "sc-holo.local.toml";
+
+/// A stream that delivers no new frame for this long counts as frozen
+/// (the docs: if the sequence stops increasing, the stream is frozen).
+const STALE_AFTER: Duration = Duration::from_secs(2);
+
+/// What sc-holo needs from one frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub sequence: u64,
+    /// `None` when not seated at a vehicle's controls (on foot, turret, passenger, menus).
+    pub vehicle: Option<Vehicle>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vehicle {
+    pub name: String,
+    pub class_name: String,
+    pub health: Option<f32>,
+    /// (overall level, per-face levels in Front, Back, Left, Right order).
+    pub shields: Option<(f32, Vec<f32>)>,
+    /// `None` when the frame has no power block.
+    pub shield_generators: Option<bool>,
+    pub shield_emitters: Option<bool>,
+    pub shield_annunciator: Annunciator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Annunciator {
+    Unknown,
+    Nominal,
+    Off,
+    Minor { flashing: bool },
+    Major { flashing: bool },
+}
+
+impl From<i32> for Annunciator {
+    fn from(v: i32) -> Self {
+        match AnnunciatorState::try_from(v) {
+            Ok(AnnunciatorState::Nominal) => Annunciator::Nominal,
+            Ok(AnnunciatorState::Off) => Annunciator::Off,
+            Ok(AnnunciatorState::MinorFlashing) => Annunciator::Minor { flashing: true },
+            Ok(AnnunciatorState::MinorOn) => Annunciator::Minor { flashing: false },
+            Ok(AnnunciatorState::MajorFlashing) => Annunciator::Major { flashing: true },
+            Ok(AnnunciatorState::MajorOn) => Annunciator::Major { flashing: false },
+            _ => Annunciator::Unknown,
+        }
+    }
+}
+
+fn snapshot(frame: &TelemetryStreamResponse) -> Snapshot {
+    let sequence = frame.header.as_ref().map_or(0, |h| h.sequence);
+    let vehicle = frame.vehicle.as_ref().and_then(|v| v.state.as_ref()).map(|s| Vehicle {
+        name: s.name.clone(),
+        class_name: s.class_name.clone(),
+        health: s.health,
+        shields: s.shields.as_ref().map(|sh| (sh.level, sh.faces.clone())),
+        shield_generators: s.power.as_ref().map(|p| p.shield_generators),
+        shield_emitters: s.power.as_ref().map(|p| p.shield_emitters),
+        shield_annunciator: s.annunciators.as_ref().map_or(Annunciator::Unknown, |a| a.shld.into()),
+    });
+    Snapshot { sequence, vehicle }
+}
+
+/// Connection state shown in the window title and the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Link {
+    Off,
+    /// No passphrase configured.
+    NoPassphrase,
+    Connecting,
+    Disconnected(Option<String>),
+    /// Connected and frames arriving.
+    Live,
+    /// Connected but no new frame for a while (game paused, loading, frozen stream).
+    Stale,
+    /// The game refused the passphrase; the client stops dialling.
+    Rejected,
+}
+
+impl std::fmt::Display for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Link::Off => write!(f, "telemetry off"),
+            Link::NoPassphrase => write!(f, "telemetry: no passphrase"),
+            Link::Connecting => write!(f, "telemetry: connecting"),
+            Link::Disconnected(None) => write!(f, "telemetry: waiting for game"),
+            Link::Disconnected(Some(e)) => write!(f, "telemetry: waiting for game ({e})"),
+            Link::Live => write!(f, "telemetry: live"),
+            Link::Stale => write!(f, "telemetry: no new frames"),
+            Link::Rejected => write!(f, "telemetry: passphrase rejected"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    status: Option<ConnectionStatus>,
+    latest: Option<Snapshot>,
+    fresh: bool,
+    last_frame_at: Option<Instant>,
+}
+
+pub struct Telemetry {
+    shared: Arc<Mutex<Shared>>,
+    no_passphrase: bool,
+}
+
+/// Reads the passphrase from the environment or the local config file.
+/// Returns the source name for logging (never the value).
+fn load_passphrase() -> Result<Option<(Passphrase, &'static str)>, String> {
+    let (raw, source) = if let Ok(v) = std::env::var(PASSPHRASE_ENV) {
+        (v, PASSPHRASE_ENV)
+    } else if Path::new(LOCAL_CONFIG).exists() {
+        let text = std::fs::read_to_string(LOCAL_CONFIG).map_err(|e| format!("reading {LOCAL_CONFIG}: {e}"))?;
+        // Minimal parse of `passphrase = "..."`; nothing else lives in this file yet.
+        let value = text.lines().find_map(|l| {
+            let l = l.trim();
+            let rest = l.strip_prefix("passphrase")?.trim_start().strip_prefix('=')?.trim();
+            Some(rest.trim_matches('"').trim_matches('\'').to_owned())
+        });
+        match value {
+            Some(v) => (v, LOCAL_CONFIG),
+            None => return Err(format!("{LOCAL_CONFIG} has no `passphrase = \"...\"` line")),
+        }
+    } else {
+        return Ok(None);
+    };
+    match Passphrase::parse(&raw) {
+        Ok(Some(p)) => Ok(Some((p, source))),
+        Ok(None) => Ok(None),
+        // The error text describes the problem, not the value.
+        Err(e) => Err(format!("passphrase from {source} is not valid: {e}")),
+    }
+}
+
+impl Telemetry {
+    /// Starts the client thread. Without a passphrase, nothing is dialled and the
+    /// link reports `NoPassphrase` (the game always requires one).
+    pub fn start(addr: &str) -> Telemetry {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let passphrase = match load_passphrase() {
+            Ok(Some((p, source))) => {
+                log!("telemetry: passphrase from {source}; dialling {addr}");
+                p
+            }
+            Ok(None) => {
+                log!(
+                    "telemetry: no passphrase. Copy it from the game (Options > Comms, FOIP, VR & Head Tracking) into \
+                     {LOCAL_CONFIG} as `passphrase = \"...\"`, or set {PASSPHRASE_ENV}. Test keys stay active."
+                );
+                return Telemetry { shared, no_passphrase: true };
+            }
+            Err(e) => {
+                log!("telemetry: {e}. Test keys stay active.");
+                return Telemetry { shared, no_passphrase: true };
+            }
+        };
+        let addr = addr.to_owned();
+        let thread_shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("telemetry".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        log!("telemetry: cannot start runtime: {e}");
+                        return;
+                    }
+                };
+                rt.block_on(run(addr, passphrase, thread_shared));
+            })
+            .expect("spawn telemetry thread");
+        Telemetry { shared, no_passphrase: false }
+    }
+
+    /// A disabled stand-in (`--no-telemetry`).
+    pub fn off() -> Telemetry {
+        Telemetry { shared: Arc::new(Mutex::new(Shared::default())), no_passphrase: false }
+    }
+
+    /// The newest snapshot if one arrived since the last call.
+    pub fn poll(&self) -> Option<Snapshot> {
+        let mut s = self.shared.lock().unwrap();
+        if s.fresh {
+            s.fresh = false;
+            s.latest.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn link(&self) -> Link {
+        if self.no_passphrase {
+            return Link::NoPassphrase;
+        }
+        let s = self.shared.lock().unwrap();
+        match &s.status {
+            None => Link::Off,
+            Some(ConnectionStatus::Connecting) => Link::Connecting,
+            Some(ConnectionStatus::Unauthenticated) => Link::Rejected,
+            Some(ConnectionStatus::Disconnected { last_error }) => Link::Disconnected(last_error.clone()),
+            Some(ConnectionStatus::Connected | ConnectionStatus::Stale) => match s.last_frame_at {
+                Some(t) if t.elapsed() < STALE_AFTER => Link::Live,
+                _ => Link::Stale,
+            },
+        }
+    }
+}
+
+async fn run(addr: String, passphrase: Passphrase, shared: Arc<Mutex<Shared>>) {
+    let (senders, mut rx) = stream::channels();
+    let _task = stream::spawn(
+        stream::Dial { addr, passphrase: Some(passphrase), after_rejection: false, fast_until: None },
+        senders,
+    );
+    shared.lock().unwrap().status = Some(rx.status.borrow().clone());
+    let mut last_seq = None;
+    loop {
+        tokio::select! {
+            r = rx.frames.changed() => {
+                if r.is_err() { break; }
+                let snap = rx.frames.borrow_and_update().as_ref().map(snapshot);
+                if let Some(snap) = snap {
+                    // A repeated sequence is the same frame sent again.
+                    if last_seq == Some(snap.sequence) { continue; }
+                    last_seq = Some(snap.sequence);
+                    let mut s = shared.lock().unwrap();
+                    s.latest = Some(snap);
+                    s.fresh = true;
+                    s.last_frame_at = Some(Instant::now());
+                }
+            }
+            r = rx.status.changed() => {
+                if r.is_err() { break; }
+                let st = rx.status.borrow_and_update().clone();
+                if matches!(st, ConnectionStatus::Unauthenticated) {
+                    log!("telemetry: the game refused the passphrase. Copy the current one from the game's options \
+                          into {LOCAL_CONFIG} and restart sc-holo.");
+                }
+                shared.lock().unwrap().status = Some(st);
+            }
+        }
+    }
+}

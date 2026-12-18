@@ -1,0 +1,11 @@
+[package]
+name = "ctm"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Minimal OpenCTM (v5, MG2) reader: positions and triangle indices only"
+
+[dependencies]
+anyhow = "1"
+lzma-rs = "0.3"
