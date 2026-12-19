@@ -1,4 +1,5 @@
-//! Shield bubble: an ellipsoid shell around the ship, split into the faces the
+//! Shield bubble: a shell around the ship (shape in shell.rs, from roomy to
+//! close-fitting by the "hug" setting), split into the faces the
 //! ship reports (1, 2 or 4: Front, Back, Left, Right). Each face glows by its
 //! own level and flashes when it drops. Drawn additively after the ship, with
 //! depth test on and depth writes off.
@@ -8,22 +9,22 @@ use glam::{Mat4, Vec3};
 use std::ffi::CString;
 
 const VS: &str = r#"#version 330 core
-layout(location = 0) in vec3 aPos;      // unit sphere
+layout(location = 0) in vec3 aPos;      // model space
+layout(location = 1) in vec3 aNormal;   // model space
 uniform mat4 uModel;
 uniform mat4 uView;
 uniform mat4 uProj;
 uniform vec3 uCenter;
-uniform vec3 uRadii;
 out vec3 vNormal;
 out vec3 vToEye;
 out vec3 vDir;
 void main() {
-    vec3 p = uCenter + aPos * uRadii;
-    vec4 viewPos = uView * uModel * vec4(p, 1.0);
+    vec4 viewPos = uView * uModel * vec4(aPos, 1.0);
     gl_Position = uProj * viewPos;
-    vNormal = mat3(uView * uModel) * normalize(aPos / uRadii);
+    // uModel is rotation x uniform scale (x mirror): fine for normals.
+    vNormal = mat3(uView * uModel) * aNormal;
     vToEye = -viewPos.xyz;
-    vDir = aPos;
+    vDir = normalize(aPos - uCenter);
 }
 "#;
 
@@ -111,7 +112,6 @@ pub struct Bubble {
     u_view: i32,
     u_proj: i32,
     u_center: i32,
-    u_radii: i32,
     u_face_count: i32,
     u_level: i32,
     u_flash: i32,
@@ -121,9 +121,14 @@ pub struct Bubble {
     u_opacity: i32,
     u_alert_color: i32,
     u_alert: i32,
-    /// Ellipsoid centre and radii in model space.
+    shell: crate::shell::Shell,
+    pub hug: f32,
+    /// Shell centre (the hull's bounding-box centre), model space.
     pub center: Vec3,
-    pub radii: Vec3,
+    /// Farthest the shell reaches from the centre: horizontally (any heading,
+    /// for spinning) and up/down. For fitting the view.
+    pub spin_radius: f32,
+    pub half_height: f32,
 }
 
 pub struct BubbleParams<'a> {
@@ -142,36 +147,10 @@ pub struct BubbleParams<'a> {
     pub alert: f32,
 }
 
-fn unit_sphere(stacks: u32, slices: u32) -> (Vec<f32>, Vec<u32>) {
-    let mut v = Vec::new();
-    let mut idx = Vec::new();
-    for i in 0..=stacks {
-        let phi = std::f32::consts::PI * i as f32 / stacks as f32;
-        for j in 0..=slices {
-            let th = std::f32::consts::TAU * j as f32 / slices as f32;
-            v.extend_from_slice(&[phi.sin() * th.cos(), phi.cos(), phi.sin() * th.sin()]);
-        }
-    }
-    let row = slices + 1;
-    for i in 0..stacks {
-        for j in 0..slices {
-            let a = i * row + j;
-            let b = a + row;
-            idx.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
-        }
-    }
-    (v, idx)
-}
-
 impl Bubble {
-    /// `center`/`half_extent`: the ship's bounding box in model space.
-    pub fn new(center: Vec3, half_extent: Vec3) -> Result<Bubble> {
-        // Hug the hull with some clearance, but keep flat ships from getting a
-        // pancake bubble: no axis shorter than 40% of the longest.
-        let longest = half_extent.max_element();
-        let radii = (half_extent * 1.18).max(Vec3::splat(0.40 * longest * 1.18));
-
-        let (verts, idx) = unit_sphere(40, 80);
+    /// `positions`: the hull; `center`/`half_extent`: its bounding box in model space.
+    pub fn new(positions: &[[f32; 3]], indices: &[u32], center: Vec3, half_extent: Vec3, hug: f32) -> Result<Bubble> {
+        let shell = crate::shell::Shell::new(positions, indices, center, half_extent);
         let program = unsafe {
             let vs = crate::render::compile(gl::VERTEX_SHADER, VS)?;
             let fs = crate::render::compile(gl::FRAGMENT_SHADER, FS)?;
@@ -195,25 +174,24 @@ impl Bubble {
             gl::BindVertexArray(vao);
             gl::GenBuffers(1, &mut vbo);
             gl::BindBuffer(gl::ARRAY_BUFFER, vbo);
-            gl::BufferData(gl::ARRAY_BUFFER, (verts.len() * 4) as isize, verts.as_ptr().cast(), gl::STATIC_DRAW);
             gl::GenBuffers(1, &mut ebo);
             gl::BindBuffer(gl::ELEMENT_ARRAY_BUFFER, ebo);
-            gl::BufferData(gl::ELEMENT_ARRAY_BUFFER, (idx.len() * 4) as isize, idx.as_ptr().cast(), gl::STATIC_DRAW);
-            gl::VertexAttribPointer(0, 3, gl::FLOAT, gl::FALSE, 12, std::ptr::null());
+            gl::VertexAttribPointer(0, 3, gl::FLOAT, gl::FALSE, 24, std::ptr::null());
             gl::EnableVertexAttribArray(0);
+            gl::VertexAttribPointer(1, 3, gl::FLOAT, gl::FALSE, 24, 12 as *const _);
+            gl::EnableVertexAttribArray(1);
             gl::BindVertexArray(0);
         }
-        Ok(Bubble {
+        let mut b = Bubble {
             program,
             vao,
             vbo,
             ebo,
-            index_count: idx.len() as i32,
+            index_count: 0,
             u_model: loc("uModel"),
             u_view: loc("uView"),
             u_proj: loc("uProj"),
             u_center: loc("uCenter"),
-            u_radii: loc("uRadii"),
             u_face_count: loc("uFaceCount"),
             u_level: loc("uLevel"),
             u_flash: loc("uFlash"),
@@ -223,9 +201,47 @@ impl Bubble {
             u_opacity: loc("uOpacity"),
             u_alert_color: loc("uAlertColor"),
             u_alert: loc("uAlert"),
+            shell,
+            hug: -1.0,
             center,
-            radii,
-        })
+            spin_radius: 0.0,
+            half_height: 0.0,
+        };
+        b.set_hug(hug);
+        Ok(b)
+    }
+
+    /// Reshapes the shell: 0 = roomier and rounder, 1 = close to the hull.
+    pub fn set_hug(&mut self, hug: f32) {
+        let hug = hug.clamp(0.0, 1.0);
+        if hug == self.hug {
+            return;
+        }
+        self.hug = hug;
+        let t0 = std::time::Instant::now();
+        let m = self.shell.build(hug);
+        let mut data = Vec::with_capacity(m.positions.len() * 6);
+        for (p, n) in m.positions.iter().zip(&m.normals) {
+            data.extend_from_slice(&[p.x, p.y, p.z, n.x, n.y, n.z]);
+        }
+        let c = self.center;
+        self.spin_radius = m.positions.iter().map(|p| glam::Vec2::new(p.x - c.x, p.z - c.z).length()).fold(0.0, f32::max);
+        self.half_height = m.positions.iter().map(|p| (p.y - c.y).abs()).fold(0.0, f32::max);
+        self.index_count = m.indices.len() as i32;
+        log!("shield shell: hug {:.0}%, {} vertices, {} triangles ({:.0?})", hug * 100.0, m.positions.len(), m.indices.len() / 3, t0.elapsed());
+        unsafe {
+            gl::BindVertexArray(self.vao);
+            gl::BindBuffer(gl::ARRAY_BUFFER, self.vbo);
+            gl::BufferData(gl::ARRAY_BUFFER, (data.len() * 4) as isize, data.as_ptr().cast(), gl::STATIC_DRAW);
+            gl::BindBuffer(gl::ELEMENT_ARRAY_BUFFER, self.ebo);
+            gl::BufferData(
+                gl::ELEMENT_ARRAY_BUFFER,
+                (m.indices.len() * 4) as isize,
+                m.indices.as_ptr().cast(),
+                gl::STATIC_DRAW,
+            );
+            gl::BindVertexArray(0);
+        }
     }
 
     pub fn draw(&self, p: &BubbleParams) {
@@ -250,7 +266,6 @@ impl Bubble {
             gl::UniformMatrix4fv(self.u_view, 1, gl::FALSE, p.view.to_cols_array().as_ptr());
             gl::UniformMatrix4fv(self.u_proj, 1, gl::FALSE, p.proj.to_cols_array().as_ptr());
             gl::Uniform3f(self.u_center, self.center.x, self.center.y, self.center.z);
-            gl::Uniform3f(self.u_radii, self.radii.x, self.radii.y, self.radii.z);
             gl::Uniform1i(self.u_face_count, count);
             gl::Uniform1fv(self.u_level, 4, levels.as_ptr());
             gl::Uniform1fv(self.u_flash, 4, p.flash.as_ptr());

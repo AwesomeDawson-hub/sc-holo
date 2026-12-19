@@ -92,6 +92,18 @@ The handoff summary was incomplete. The stream (`TelemetryStream`, ~20 Hz) has t
   `server.game.telemetry.debug.displayinfo`. It's useful for measuring sc-holo's in-game FPS impact.
 - RPCs besides the stream: `TriggerGameAction` / `ListTriggerableActions` (StarDeck buttons). sc-holo doesn't need them.
 
+Shield shell that hugs the hull (built 2026-12-18, `shell.rs`): the old bubble was an egg fitted to the bounding
+box, so diagonal wings poked through (Scorpius: 25 % of vertices outside, 37 % past the surface; Cutlass Red 7 %).
+First try (radius per direction from the centre, smoothed) gave lobes and pinched "heart/doughnut" shapes: the user
+found it bulbous. Now an offset surface: voxel grid (96 cells along the length), hull triangles rasterised, exact
+distance transform, outside = flood fill from the grid edge beyond the clearance (no inner shells), field blurred,
+surface nets + gradient normals (grid 128 cells along the length since the user asked for closer shields on big
+ships: close end 2.8 % clearance, was 5.5 %). Hug (H key overrides for the current ship). Default by ship size, user's rule: small/medium 90 % (was 80 %, user wanted tighter), large 90 %, capital 100 %
+(RSI size class or listed length >= 60 / 150 m, whichever is bigger; 188 / 47 / 15 ships). Size class and length come
+with the manufacturer query (adding them to the list query breaks paging, like manufacturer). goes from clearance 28 % of the half-length with heavy
+rounding (soft bubble) to 2.8 % with light rounding (close glow). ~0.3 s per ship per hug change.
+`cargo run --release -p sc-holo --example bubble_fit`: all 66 downloaded ships fully inside at hug 0 / 0.5 / 1.
+
 Automatic ship matching (built 2026-12-18, `shipmatch.rs`): the game's vehicle `name` + `class_name` are scored
 against the catalogue by word overlap (manufacturer words/codes dropped, Mk variants unified, the page URL's words
 count, e.g. "Mercury" <- crusader-mercury-star-runner). It must beat the runner-up clearly, else nothing switches and

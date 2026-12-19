@@ -188,6 +188,8 @@ mod tests {
             manufacturer: maker.into(),
             url: url.into(),
             ctm: Some(ctm.into()),
+            size: None,
+            length_m: None,
         }
     }
 

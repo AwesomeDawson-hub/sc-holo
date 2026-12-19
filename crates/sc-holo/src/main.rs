@@ -11,6 +11,8 @@
 //!   K          cycle the keep-alive re-send rate (20 / 10 / 5 / 2 / 1 / 0.5 Hz)
 //!   M          mirror the model left/right
 //!   B          bubble brightness (100 / 60 / 30 / 150 %)
+//!   H          shield hug for this ship: 0 / 25 / 50 / 80 / 90 / 100 % (roomy bubble -> close
+//!              to the hull). Each ship starts at 90 %, capital 100 %.
 //!   L          lean into turns and shake under G / recoil on/off (live telemetry)
 //! Test keys for health and shields (off once live telemetry arrives; --no-telemetry keeps them):
 //!   Arrows     hit a shield face: Up = front, Down = back, Left = port, Right = starboard
@@ -33,6 +35,7 @@ mod camera;
 mod bubble;
 mod catalog;
 mod selector;
+mod shell;
 mod shipmatch;
 mod render;
 mod status;
@@ -92,6 +95,10 @@ const POP_STEP: f32 = 0.1;
 const DEFAULT_DEPTHINESS: f32 = 0.6;
 /// Tuned on the Go with the Mercury (2026-12-18): depthiness 0.6, size 1.3.
 const DEFAULT_MODEL_SIZE: f32 = 1.3;
+/// Shield shell: 0 = roomy bubble .. 1 = close to the hull. Set per ship from its
+/// size (catalog::Ship::shield_hug: 90 %, capital 100 %); H overrides.
+const DEFAULT_HUG: f32 = catalog::HUG_NORMAL;
+const HUG_STEPS: [f32; 6] = [0.0, 0.25, 0.5, 0.8, 0.9, 1.0];
 /// Bubble brightness (B cycles 100 / 60 / 30 / 150 %); user-tuned to 30 % on 2026-12-18.
 const DEFAULT_BUBBLE_OPACITY: f32 = 0.3;
 const QUILT_SCALES: [f32; 5] = [1.0, 0.85, 0.75, 0.6, 0.5];
@@ -106,6 +113,8 @@ struct Args {
     no_telemetry: bool,
     /// Save the whole window (panel included) a few seconds after start-up.
     save_window: Option<PathBuf>,
+    /// Shield hug 0..1 (default DEFAULT_HUG).
+    hug: Option<f32>,
     telemetry_addr: String,
     save_quilt: Option<PathBuf>,
     save_preview: Option<PathBuf>,
@@ -127,6 +136,7 @@ fn parse_args() -> Result<Args> {
         no_bridge: false,
         no_telemetry: false,
         save_window: None,
+        hug: None,
         telemetry_addr: telemetry::DEFAULT_ADDR.to_owned(),
         save_quilt: None,
         save_preview: None,
@@ -153,6 +163,7 @@ fn parse_args() -> Result<Args> {
             "--save-preview" => a.save_preview = Some(val()?.into()),
             "--exit" => a.exit_after_save = true,
             "--spin" => a.spin = true,
+            "--hug" => a.hug = Some(val()?.parse()?),
             "--yaw" => a.yaw_deg = Some(val()?.parse()?),
             "--health" => a.health = Some(val()?.parse()?),
             "--alert" => {
@@ -326,6 +337,8 @@ struct State {
     preview_save_pending: Option<PathBuf>,
     /// Whole window incl. the selector panel (debugging the UI).
     window_save_pending: Option<PathBuf>,
+    /// --hug: fixed shield distance for every ship (else by size).
+    hug_override: Option<f32>,
     window_save_at: Option<(Instant, PathBuf)>,
     exit_after_save: bool,
     resend_idx: usize,
@@ -354,16 +367,16 @@ impl Drop for State {
 fn fit_model(camera: &camera::LkgCamera, settings: &bridge::DisplaySettings, mesh: &render::Mesh, bubble: &bubble::Bubble) -> (f32, f32) {
     let half_h = camera.visible_half_height();
     let half_w = half_h * settings.display_aspect;
-    let spin_r = bubble.radii.x.max(bubble.radii.z).max(mesh.radius_xz);
-    let fit = (0.75 * half_w / spin_r.max(1e-3)).min(0.65 * half_h / bubble.radii.y.max(1e-3));
+    let spin_r = bubble.spin_radius.max(mesh.radius_xz);
+    let fit = (0.75 * half_w / spin_r.max(1e-3)).min(0.65 * half_h / bubble.half_height.max(1e-3));
     (fit, spin_r * fit)
 }
 
 impl State {
     /// Swaps in a new ship model (from the selector).
-    fn set_model(&mut self, cpu: &ctm::Mesh, label: String) -> Result<()> {
+    fn set_model(&mut self, cpu: &ctm::Mesh, label: String, hug: f32) -> Result<()> {
         let mesh = render::Mesh::upload(cpu);
-        let bubble = bubble::Bubble::new(mesh.center, mesh.extent * 0.5)?;
+        let bubble = bubble::Bubble::new(&cpu.positions, &cpu.indices, mesh.center, mesh.extent * 0.5, hug)?;
         let (fit, radius) = fit_model(&self.camera, &self.settings, &mesh, &bubble);
         log!(
             "model {label}: {} vertices, {} triangles, extent {:?}, fit scale {fit:.5}",
@@ -624,7 +637,16 @@ impl State {
         }
         self.poll_telemetry();
         if let Some((ship, mesh)) = self.catalog.poll() {
-            self.set_model(&mesh, ship.label())?;
+            // Shield distance from the ship's size, unless --hug fixes it.
+            let hug = self.hug_override.unwrap_or_else(|| ship.shield_hug());
+            log!(
+                "{}: size {} / {} m -> shield hug {:.0}%",
+                ship.label(),
+                ship.size.as_deref().unwrap_or("?"),
+                ship.length_m.map_or("?".to_owned(), |l| format!("{l}")),
+                hug * 100.0
+            );
+            self.set_model(&mesh, ship.label(), hug)?;
             self.shown_ship = Some(ship);
         }
         self.auto_match();
@@ -1043,6 +1065,17 @@ impl State {
                         self.test_status(|s| s.alert = s.alert.cycle());
                         return Ok(());
                     }
+                    "h" | "H" => {
+                        let next = HUG_STEPS.iter().copied().find(|h| *h > self.bubble.hug + 0.01).unwrap_or(HUG_STEPS[0]);
+                        self.bubble.set_hug(next);
+                        let (fit, radius) = fit_model(&self.camera, &self.settings, &self.mesh, &self.bubble);
+                        self.fit_scale = fit;
+                        self.scene_radius = radius;
+                        self.dirty = true;
+                        self.preview_dirty = true;
+                        log!("shield hug {:.0}% (0 = roomy bubble, 100 = close to the hull), fit scale {fit:.5}", next * 100.0);
+                        return Ok(());
+                    }
                     "l" | "L" => {
                         self.motion.enabled = !self.motion.enabled;
                         log!("lean and shake {}", if self.motion.enabled { "on" } else { "off" });
@@ -1155,12 +1188,12 @@ impl App {
             t.elapsed()
         );
         let mesh = render::Mesh::upload(&cpu_mesh);
-        drop(cpu_mesh);
         let program = render::Program::new()?;
 
         let camera = camera::LkgCamera::new(settings.viewcone, settings.display_aspect);
         // Fit the shield bubble (which encloses the hull) rather than the hull itself.
-        let bubble = bubble::Bubble::new(mesh.center, mesh.extent * 0.5)?;
+        let bubble = bubble::Bubble::new(&cpu_mesh.positions, &cpu_mesh.indices, mesh.center, mesh.extent * 0.5, self.args.hug.unwrap_or(DEFAULT_HUG))?;
+        drop(cpu_mesh);
         let (fit_scale, scene_radius) = fit_model(&camera, &settings, &mesh, &bubble);
         log!("model extent {:?}, fit scale {:.5}", mesh.extent, fit_scale);
         let start_label = self
@@ -1240,6 +1273,7 @@ impl App {
             save_pending: self.args.save_quilt.clone(),
             preview_save_pending: self.args.save_preview.clone(),
             window_save_pending: None,
+            hug_override: self.args.hug,
             window_save_at: self.args.save_window.clone().map(|p| (Instant::now() + Duration::from_secs(8), p)),
             exit_after_save: self.args.exit_after_save,
             resend_idx: 0,

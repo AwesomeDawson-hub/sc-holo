@@ -24,9 +24,16 @@ const MAX_PAGES: u32 = 60;
 const LIST_QUERY: &str = r#"query($p:Int){ store(name:"pledge", browse:true){ search(query:{ships:{all:true}, limit:30, page:$p}){ totalCount resources { ... on RSIShip { id title url media { ctm } } } } } }"#;
 /// Manufacturers, fetched separately. Its paging is unreliable (see above), so it
 /// runs at a few page sizes until every ship has one; leftovers go under "Other".
-const MAKER_QUERY: &str = r#"query($p:Int,$l:Int){ store(name:"pledge", browse:true){ search(query:{ships:{all:true}, limit:$l, page:$p}){ resources { ... on RSIShip { id manufacturer { name } } } } } }"#;
+const MAKER_QUERY: &str = r#"query($p:Int,$l:Int){ store(name:"pledge", browse:true){ search(query:{ships:{all:true}, limit:$l, page:$p}){ resources { ... on RSIShip { id manufacturer { name } size length } } } } }"#;
 const MAKER_PAGE_SIZES: [u32; 4] = [30, 25, 15, 10];
 const USER_AGENT: &str = "sc-holo (personal Looking Glass ship viewer)";
+
+/// Shield distance ("hug", see shell.rs) by ship size: user-tuned 2026-12-18.
+pub const HUG_NORMAL: f32 = 0.9; // was 0.8; user: small ships needed to be tighter
+pub const HUG_LARGE: f32 = 0.9;
+pub const HUG_CAPITAL: f32 = 1.0;
+const LARGE_FROM_M: f32 = 60.0;
+const CAPITAL_FROM_M: f32 = 150.0;
 
 pub const MODELS_DIR: &str = "models";
 
@@ -39,6 +46,12 @@ pub struct Ship {
     pub url: String,
     /// Absolute model URL; `None` when RSI has no model for it.
     pub ctm: Option<String>,
+    /// RSI's size class as listed ("Small", "large", "Capital", ...; casing varies).
+    #[serde(default)]
+    pub size: Option<String>,
+    /// Listed length in metres (RSI's figure; occasionally wrong).
+    #[serde(default)]
+    pub length_m: Option<f32>,
 }
 
 impl Ship {
@@ -58,6 +71,23 @@ impl Ship {
             .collect();
         let key = key.trim_end_matches(".ctm");
         Some(Path::new(MODELS_DIR).join("ships").join(format!("{key}.ctm")))
+    }
+
+    /// Shield distance for this ship: big ships get their shield closer to the
+    /// hull, so it doesn't look far off on a large hull. RSI's size class or the
+    /// listed length, whichever says bigger (both have occasional errors).
+    pub fn shield_hug(&self) -> f32 {
+        let class = match self.size.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("capital") => HUG_CAPITAL,
+            Some("large") => HUG_LARGE,
+            _ => HUG_NORMAL,
+        };
+        let by_length = match self.length_m {
+            Some(l) if l >= CAPITAL_FROM_M => HUG_CAPITAL,
+            Some(l) if l >= LARGE_FROM_M => HUG_LARGE,
+            _ => HUG_NORMAL,
+        };
+        class.max(by_length)
     }
 
     pub fn label(&self) -> String {
@@ -136,14 +166,24 @@ fn fetch_list() -> Result<Vec<Ship>> {
             let ctm = it.pointer("/media/ctm").and_then(|v| v.as_str()).filter(|u| !u.is_empty()).map(|u| {
                 if u.starts_with('/') { format!("{SITE}{u}") } else { u.to_owned() }
             });
-            ships.push(Ship { id, title: s("/title"), manufacturer: String::new(), url: s("/url"), ctm });
+            ships.push(Ship {
+                id,
+                title: s("/title"),
+                manufacturer: String::new(),
+                url: s("/url"),
+                ctm,
+                size: None,
+                length_m: None,
+            });
         }
     }
     if ships.is_empty() {
         return Err(anyhow!("RSI returned no ships"));
     }
 
-    let mut makers: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // Manufacturer, size class and length per ship id.
+    let mut makers: std::collections::HashMap<String, (String, Option<String>, Option<f32>)> =
+        std::collections::HashMap::new();
     'sizes: for limit in MAKER_PAGE_SIZES {
         for page in 1..=MAX_PAGES {
             let items = graphql(&agent, MAKER_QUERY, serde_json::json!({ "p": page, "l": limit }))?;
@@ -152,7 +192,9 @@ fn fetch_list() -> Result<Vec<Ship>> {
             }
             for it in &items {
                 if let Some(m) = it.pointer("/manufacturer/name").and_then(|v| v.as_str()) {
-                    makers.insert(id_of(it), m.to_owned());
+                    let size = it.get("size").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_owned);
+                    let length = it.get("length").and_then(|v| v.as_f64()).filter(|l| *l > 0.0).map(|l| l as f32);
+                    makers.insert(id_of(it), (m.to_owned(), size, length));
                 }
             }
             if ships.iter().all(|s| makers.contains_key(&s.id)) {
@@ -162,10 +204,17 @@ fn fetch_list() -> Result<Vec<Ship>> {
     }
     let mut unknown = 0;
     for s in &mut ships {
-        s.manufacturer = makers.get(&s.id).cloned().unwrap_or_else(|| {
-            unknown += 1;
-            "Other".to_owned()
-        });
+        match makers.get(&s.id) {
+            Some((m, size, length)) => {
+                s.manufacturer = m.clone();
+                s.size = size.clone();
+                s.length_m = *length;
+            }
+            None => {
+                unknown += 1;
+                s.manufacturer = "Other".to_owned();
+            }
+        }
     }
     if unknown > 0 {
         log!("ship list: no manufacturer for {unknown} ships (listed under Other)");
@@ -232,7 +281,8 @@ impl Catalog {
             .collect();
         let mut c = Catalog { ships, cached: HashSet::new(), busy: None, error: None, jobs, events };
         c.rescan();
-        if c.ships.is_empty() {
+        // Empty, or saved before sizes were part of the list: fetch it again.
+        if c.ships.is_empty() || c.ships.iter().all(|s| s.size.is_none() && s.length_m.is_none()) {
             c.refresh();
         }
         c
@@ -292,5 +342,33 @@ impl Catalog {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ship(size: Option<&str>, length: Option<f32>) -> Ship {
+        Ship {
+            id: String::new(),
+            title: String::new(),
+            manufacturer: String::new(),
+            url: String::new(),
+            ctm: None,
+            size: size.map(str::to_owned),
+            length_m: length,
+        }
+    }
+
+    #[test]
+    fn shield_hug_by_size() {
+        assert_eq!(ship(Some("Small"), Some(21.0)).shield_hug(), HUG_NORMAL);
+        assert_eq!(ship(Some("Medium"), Some(51.0)).shield_hug(), HUG_NORMAL);
+        assert_eq!(ship(Some("large"), Some(13.4)).shield_hug(), HUG_LARGE); // Caterpillar's wrong length
+        assert_eq!(ship(Some("medium"), Some(83.0)).shield_hug(), HUG_LARGE); // long for its class
+        assert_eq!(ship(Some("Capital"), Some(119.0)).shield_hug(), HUG_CAPITAL);
+        assert_eq!(ship(None, Some(209.0)).shield_hug(), HUG_CAPITAL);
+        assert_eq!(ship(None, None).shield_hug(), HUG_NORMAL);
     }
 }
