@@ -1,4 +1,4 @@
-//! Shield bubble: a shell around the ship (shape in shell.rs, from roomy to
+﻿//! Shield bubble: a shell around the ship (shape in shell.rs, from roomy to
 //! close-fitting by the "hug" setting), split into the faces the
 //! ship reports (1, 2 or 4: Front, Back, Left, Right). Each face glows by its
 //! own level and flashes when it drops. Drawn additively after the ship, with
@@ -72,12 +72,25 @@ void main() {
     }
     level = clamp(level, 0.0, 1.0);
 
+    // Colour follows the whole range so even small hits show:
+    // 100 % blue -> 75 % violet -> 50 % amber -> 0 % red.
     vec3 full = vec3(0.35, 0.62, 1.00);
-    vec3 weak = vec3(1.00, 0.28, 0.20);
-    vec3 col = mix(weak, full, smoothstep(0.05, 0.6, level));
-    // Bright rim, faint body; a depleted face keeps a dim red outline.
-    float intensity = rim * (0.10 + 0.90 * level) + 0.025 * level;
-    if (level < 0.02) intensity = 0.10 * rim;
+    vec3 mid  = vec3(0.75, 0.45, 1.00);
+    vec3 half = vec3(1.00, 0.62, 0.15);
+    vec3 weak = vec3(1.00, 0.20, 0.15);
+    vec3 col = level > 0.75 ? mix(mid, full, (level - 0.75) / 0.25)
+             : level > 0.5  ? mix(half, mid, (level - 0.5) / 0.25)
+             :                mix(weak, half, level / 0.5);
+    // The shell hugs the hull, so its rim is thin: the body has to carry the
+    // colour too. Every face tints the ship it covers by its strength, and a
+    // weak or dead face glows red over it rather than fading out.
+    // Red glow peaks around 10-25 % and fades out as the face empties: a dead
+    // face (no shield there) is only a faint red outline, coming back in as
+    // it starts to regenerate.
+    float present = smoothstep(0.0, 0.12, level);
+    float weakness = (1.0 - level) * present;
+    float intensity = (rim * (0.6 + 0.9 * level) + 0.35 + 1.1 * weakness) * present
+                    + (1.0 - present) * 0.25 * rim;
 
     // Faint seams between faces so the layout reads even at full strength.
     float seam = 0.0;
@@ -87,8 +100,19 @@ void main() {
     }
     intensity += seam * level;
 
-    col = mix(col, vec3(1.0), 0.7 * flash);
-    intensity += flash * (0.55 * rim + 0.10);
+    // Hit: the face brightens and a ring sweeps from its middle to its edges
+    // as the flash decays, so you can see which side was hit.
+    float ring = 0.0;
+    vec2 axes[4] = vec2[4](vec2(0.0, 1.0), vec2(0.0, -1.0), vec2(-1.0, 0.0), vec2(1.0, 0.0));
+    float span = (uFaceCount >= 4) ? 0.785 : (uFaceCount == 2 ? 1.571 : 3.142);
+    for (int i = 0; i < 4; i++) {
+        if (uFlash[i] <= 0.01 || w[i] <= 0.01) continue;
+        float a = acos(clamp(dot(h, axes[i]), -1.0, 1.0)) / span;   // 0 middle .. 1 edge
+        float r = 1.15 * (1.0 - uFlash[i]);                        // ring position
+        ring += w[i] * uFlash[i] * exp(-pow((a - r) * 5.0, 2.0));
+    }
+    col = mix(col, vec3(1.0), 0.45 * flash);
+    intensity += flash * (0.8 * rim + 0.5) + ring * 3.0;
 
     if (uPowered < 0.5) {
         col = vec3(0.45, 0.45, 0.50);

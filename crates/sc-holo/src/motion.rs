@@ -152,6 +152,8 @@ mod tests {
 
     fn snap(t_ms: i64, heading: f32, vs: f32, g: f32, gunfire: f32) -> Snapshot {
         Snapshot {
+            context: String::new(),
+            flight_debug: String::new(),
             sequence: t_ms as u64,
             game_time_ms: t_ms,
             gunfire,

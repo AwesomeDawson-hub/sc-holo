@@ -126,6 +126,7 @@ struct Args {
     /// Start-up status for offline renders: `--health 0.4 --shields 1,0.3,0.8,0`.
     health: Option<f32>,
     shields: Option<Vec<f32>>,
+    flash: Option<Vec<f32>>,
     alert: status::Alert,
     pitch_deg: Option<f32>,
 }
@@ -145,6 +146,7 @@ fn parse_args() -> Result<Args> {
         yaw_deg: None,
         health: None,
         shields: None,
+        flash: None,
         alert: status::Alert::None,
         pitch_deg: None,
         fps: 20.0,
@@ -172,6 +174,10 @@ fn parse_args() -> Result<Args> {
                     "major" => status::Alert::Major { flashing: false },
                     other => return Err(anyhow!("--alert takes minor or major, not {other}")),
                 }
+            }
+            // Offline renders: per-face hit flash, e.g. --flash 0,0.5,0,0 (ring part-way out).
+            "--flash" => {
+                a.flash = Some(val()?.split(',').map(|s| s.trim().parse()).collect::<Result<_, _>>()?)
             }
             "--shields" => {
                 a.shields = Some(val()?.split(',').map(|s| s.trim().parse()).collect::<Result<_, _>>()?)
@@ -300,6 +306,9 @@ struct State {
     vehicle_name: Option<String>,
     seated: Option<bool>,
     last_link: Option<String>,
+    /// Last logged frame context (game state, seat, blocks present).
+    last_context: Option<String>,
+    motion_log_at: Instant,
 
     // Matching the live game ship to a catalogue model (shipmatch.rs).
     /// The game's class name for the ship we're in.
@@ -853,9 +862,14 @@ impl State {
             self.last_link = Some(link);
         }
         let Some(snap) = self.telemetry.poll() else { return };
+        if self.last_context.as_deref() != Some(snap.context.as_str()) {
+            log!("telemetry frame: {}", snap.context); // logged when it changes
+            self.last_context = Some(snap.context.clone());
+        }
         self.motion.apply(&snap);
-        if snap.vehicle.is_some() && snap.sequence % 20 == 0 {
-            log!("motion: {}", self.motion.describe()); // about once a second
+        if snap.vehicle.is_some() && self.motion_log_at.elapsed() >= Duration::from_millis(500) {
+            self.motion_log_at = Instant::now();
+            log!("motion: {}  <- {}", self.motion.describe(), snap.flight_debug); // twice a second
         }
         let Some(v) = snap.vehicle else {
             if self.seated != Some(false) {
@@ -1214,7 +1228,7 @@ impl App {
             preview_dirty: true,
             quilt,
             bubble,
-            ship: status::ShipView::new({
+            ship: { let mut view = status::ShipView::new({
                 let mut s = status::ShipStatus::full(4);
                 s.alert = self.args.alert;
                 if let Some(h) = self.args.health {
@@ -1224,7 +1238,13 @@ impl App {
                     sh.faces = f.clone();
                 }
                 s
-            }),
+            });
+            if let Some(f) = &self.args.flash {
+                for (d, v) in view.flash.iter_mut().zip(f) {
+                    *d = *v;
+                }
+            }
+            view },
             bubble_opacity: DEFAULT_BUBBLE_OPACITY,
             motion: motion::Motion::new(),
             regen_sim: true,
@@ -1240,6 +1260,8 @@ impl App {
             vehicle_name: None,
             seated: None,
             last_link: None,
+            last_context: None,
+            motion_log_at: Instant::now(),
             live_class: None,
             shown_ship: None,
             manual_pick: false,

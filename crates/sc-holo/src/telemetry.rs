@@ -26,6 +26,10 @@ const STALE_AFTER: Duration = Duration::from_secs(2);
 /// What sc-holo needs from one frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
+    /// Where the player is, for the log: game state and mode, seat, which blocks the frame has.
+    pub context: String,
+    /// Raw flight and force-feedback numbers, for working out what follows turning.
+    pub flight_debug: String,
     pub sequence: u64,
     /// Game time of the frame (ms), for rates such as turn speed.
     pub game_time_ms: i64,
@@ -104,7 +108,49 @@ fn snapshot(frame: &TelemetryStreamResponse) -> Snapshot {
         }),
     });
     let ff = frame.force_feedback.as_ref();
+    let game = frame.game.as_ref();
+    let actor = frame.actor.as_ref().and_then(|a| a.state.as_ref());
+    let context = format!(
+        "game {:?} mode {:?} | actor {} {:?} {:?} seat {:?} | vehicle {} weapons {} turret {}",
+        game.map(|g| sc_telemetry_proto::v1::GameState::try_from(g.state).map_or("?".into(), |s| format!("{s:?}"))),
+        game.map(|g| g.game_mode.as_str()).unwrap_or(""),
+        if frame.actor.is_some() { "yes" } else { "no" },
+        actor.map(|a| sc_telemetry_proto::v1::ActorLocomotionState::try_from(a.locomotion).map_or("?".into(), |s| format!("{s:?}"))),
+        actor.map(|a| sc_telemetry_proto::v1::ActorCrewRole::try_from(a.crew_role).map_or("?".into(), |s| format!("{s:?}"))),
+        actor.map(|a| a.seat_name.as_str()).unwrap_or(""),
+        if frame.vehicle.as_ref().is_some_and(|v| v.state.is_some()) { "yes" } else if frame.vehicle.is_some() { "empty" } else { "no" },
+        if frame.weapons.is_some() { "yes" } else { "no" },
+        if frame.turret.is_some() { "yes" } else { "no" },
+    );
+    let inst = frame.vehicle.as_ref().and_then(|v| v.state.as_ref()).and_then(|s| s.flight.as_ref()).and_then(|f| f.instruments.as_ref());
+    let axes = |a: Option<&sc_telemetry_proto::v1::FeedbackAxes>| {
+        a.map_or("-".to_owned(), |a| {
+            let f = |x: Option<&sc_telemetry_proto::v1::AxisFeedback>| x.map_or("-".to_owned(), |x| format!("{:.2}/{:.2}", x.resistance, x.damping));
+            format!("x {} y {} z {}", f(a.x.as_ref()), f(a.y.as_ref()), f(a.z.as_ref()))
+        })
+    };
+    let ffb = frame.force_feedback.as_ref();
+    let st = frame.vehicle.as_ref().and_then(|v| v.state.as_ref());
+    let flight_debug = format!(
+        "health {:?} shields {:?} power gen {:?} emit {:?} plant {:?} ann {:?} | hdg {} vs {} spd {} g {} | ff angular(res/damp) [{}] linear [{}] gun {:.2} shaker {:.2}",
+        st.map(|s| s.health),
+        st.and_then(|s| s.shields.as_ref()).map(|sh| (sh.level, sh.faces.clone())),
+        st.and_then(|s| s.power.as_ref()).map(|p| p.shield_generators),
+        st.and_then(|s| s.power.as_ref()).map(|p| p.shield_emitters),
+        st.and_then(|s| s.power.as_ref()).map(|p| p.powerplants),
+        st.and_then(|s| s.annunciators.as_ref()).map(|a| a.shld),
+        inst.map_or("-".into(), |i| format!("{:.1}", i.heading)),
+        inst.map_or("-".into(), |i| format!("{:.1}", i.vertical_speed_indicator)),
+        inst.map_or("-".into(), |i| format!("{:.0}", i.speed)),
+        inst.and_then(|i| i.g_meter.as_ref()).map_or("-".into(), |g| format!("{:.2}", g.current)),
+        axes(ffb.and_then(|f| f.angular.as_ref())),
+        axes(ffb.and_then(|f| f.linear.as_ref())),
+        ffb.map_or(0.0, |f| f.gunfire),
+        ffb.map_or(0.0, |f| f.stick_shaker),
+    );
     Snapshot {
+        context,
+        flight_debug,
         sequence,
         game_time_ms: frame.header.as_ref().map_or(0, |h| h.game_time_unix_ms),
         gunfire: ff.map_or(0.0, |f| f.gunfire),

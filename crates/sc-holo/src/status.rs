@@ -1,4 +1,4 @@
-//! Ship status shown by the hologram, shaped like the telemetry `VehicleState`
+﻿//! Ship status shown by the hologram, shaped like the telemetry `VehicleState`
 //! (health + shields), plus the hit-flash bookkeeping. Test keys drive it for
 //! now; the telemetry client will call `ShipView::apply` with real frames.
 
@@ -79,7 +79,9 @@ impl ShipStatus {
 /// Smallest change worth a redraw (design: "shield change above ~1%").
 const CHANGE_EPS: f32 = 0.01;
 /// Flash decay time constant, seconds.
-const FLASH_TAU: f32 = 0.18;
+const FLASH_TAU: f32 = 0.45;
+/// A face drop this big between updates counts as a hit (flash + ripple).
+const HIT_EPS: f32 = 0.003;
 /// Hull brightness with the power plant off (health colour kept).
 pub const UNPOWERED_BRIGHTNESS: f32 = 0.4;
 /// Power-down fade time constant, and power-up time (systems coming online).
@@ -134,15 +136,16 @@ impl ShipView {
     }
 
     /// Applies a new status. Returns true if anything visible changed.
-    /// A face that dropped by more than 1% flashes.
+    /// A face that dropped by more than HIT_EPS flashes.
     pub fn apply(&mut self, new: ShipStatus) -> bool {
         let mut changed = false;
         let mut relayout = false;
         match (&self.status.shields, &new.shields) {
             (Some(old), Some(cur)) if old.faces.len() == cur.faces.len() => {
                 for (i, (o, c)) in old.faces.iter().zip(&cur.faces).enumerate().take(4) {
-                    if *c < *o - CHANGE_EPS {
+                    if *c < *o - HIT_EPS {
                         self.flash[i] = 1.0;
+                        changed = true;
                     }
                     if (c - o).abs() > CHANGE_EPS {
                         changed = true;
