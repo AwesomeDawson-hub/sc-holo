@@ -28,6 +28,8 @@ const STALE_AFTER: Duration = Duration::from_secs(2);
 pub struct Snapshot {
     /// Where the player is, for the log: game state and mode, seat, which blocks the frame has.
     pub context: String,
+    /// Game mode id ("SC_Default", "EA_Duel", ...); empty from the test game.
+    pub game_mode: String,
     /// Raw flight and force-feedback numbers, for working out what follows turning.
     pub flight_debug: String,
     pub sequence: u64,
@@ -149,6 +151,7 @@ fn snapshot(frame: &TelemetryStreamResponse) -> Snapshot {
         ffb.map_or(0.0, |f| f.stick_shaker),
     );
     Snapshot {
+        game_mode: game.map(|g| g.game_mode.clone()).unwrap_or_default(),
         context,
         flight_debug,
         sequence,

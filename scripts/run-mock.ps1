@@ -3,9 +3,11 @@
 # Reuses a mock this script started earlier if it's still running; restarts
 # sc-holo if it's already open (only one copy can drive the Go).
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\run-mock.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\run-mock.ps1 [-Faces 4|2|1]
+#   (-Faces: shield layout the test game reports; default 4)
 #   (the desktop shortcut "SC-Holo (test game)" runs this)
 
+param([ValidateSet(1, 2, 4)][int]$Faces = 4)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -24,11 +26,14 @@ $addr = $null
 if (Test-Path $state) {
     $s = Get-Content $state -Raw | ConvertFrom-Json
     $p = Get-Process -Id $s.pid -ErrorAction SilentlyContinue
-    if ($p -and $p.ProcessName -eq 'mock_game') { $addr = $s.addr }
+    $sameFaces = ($s.faces -as [int]) -eq $Faces -or (-not $s.faces -and $Faces -eq 4)
+    if ($p -and $p.ProcessName -eq 'mock_game') {
+        if ($sameFaces) { $addr = $s.addr } else { Stop-Process -Id $p.Id -Force }
+    }
 }
 if (-not $addr) {
     $out = Join-Path $env:TEMP 'sc-holo-mock.txt'
-    $m = Start-Process -FilePath $mock -RedirectStandardOutput $out -WindowStyle Hidden -PassThru
+    $m = Start-Process -FilePath $mock -ArgumentList '--faces', $Faces -RedirectStandardOutput $out -WindowStyle Hidden -PassThru
     for ($i = 0; $i -lt 50 -and -not $addr; $i++) {
         Start-Sleep -Milliseconds 200
         if (Test-Path $out) {
@@ -37,7 +42,7 @@ if (-not $addr) {
         }
     }
     if (-not $addr) { throw "The mock game didn't start (see $out)." }
-    @{ pid = $m.Id; addr = $addr } | ConvertTo-Json | Set-Content $state -Encoding utf8
+    @{ pid = $m.Id; addr = $addr; faces = $Faces } | ConvertTo-Json | Set-Content $state -Encoding utf8
 }
 
 # Only one sc-holo can drive the Go.

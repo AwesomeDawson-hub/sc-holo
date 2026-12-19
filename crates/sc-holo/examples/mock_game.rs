@@ -9,6 +9,8 @@
 //!   .\target\release\sc-holo.exe --telemetry-addr <printed address>
 //!
 //! Another ship: `--ship "Anvil F7C Hornet Mk II" ANVL_Hornet_F7C_Mk2` (name, class name).
+//! Shield layout: `--faces 4` (default, quadrant), `--faces 2` (front/back: port hits
+//! land on the front, starboard on the back) or `--faces 1` (one bubble).
 //!
 //! Scenario (seconds): 0–4 main menu · 4 seated in a Mercury · 8–11 front shield
 //! under fire until it collapses · 11–14 port then starboard hits · 14–20 hull
@@ -78,8 +80,15 @@ fn main() {
             Some(i) if args.len() > i + 2 => (args[i + 1].clone(), args[i + 2].clone()),
             _ => ("Crusader Mercury Star Runner".to_owned(), "CRUS_Star_Runner".to_owned()),
         };
-        println!("ship: {name} ({class})");
-        let frames = scenario(&name, &class);
+        let n_faces = match args.iter().position(|a| a == "--faces").and_then(|i| args.get(i + 1)) {
+            Some(v) => match v.parse::<usize>() {
+                Ok(n @ (1 | 2 | 4)) => n,
+                _ => panic!("--faces must be 1, 2 or 4"),
+            },
+            None => 4,
+        };
+        println!("ship: {name} ({class}), {n_faces} shield faces");
+        let frames = scenario(&name, &class, n_faces);
         let n = frames.len();
         let mock = MockServer::builder()
             .frames(frames)
@@ -96,7 +105,13 @@ fn main() {
     });
 }
 
-fn scenario(name: &str, class: &str) -> Vec<TelemetryStreamResponse> {
+fn scenario(name: &str, class: &str, n_faces: usize) -> Vec<TelemetryStreamResponse> {
+    // Script hits are in quadrant order (Front, Back, Left, Right); fold them onto the layout.
+    let face_of = |q: usize| match n_faces {
+        1 => 0,
+        2 => [0, 1, 0, 1][q],
+        _ => q,
+    };
     let dt = 1.0 / HZ;
     let hits = hits();
     let mut faces = [1.0f32; 4];
@@ -112,12 +127,13 @@ fn scenario(name: &str, class: &str) -> Vec<TelemetryStreamResponse> {
         // Hits and regen (only while generators run; with them off the faces drain).
         for &(ht, face, dmg) in &hits {
             if ht >= t && ht < t + dt {
+                let face = face_of(face);
                 faces[face] = (faces[face] - dmg).max(0.0);
                 last_hit[face] = t;
                 collapsed[face] = faces[face] <= 0.0;
             }
         }
-        for i in 0..4 {
+        for i in 0..n_faces {
             if !generators_on {
                 faces[i] = (faces[i] - 0.5 * dt).max(0.0);
                 continue;
@@ -131,11 +147,12 @@ fn scenario(name: &str, class: &str) -> Vec<TelemetryStreamResponse> {
             }
         }
         let health = if t < 14.0 { 1.0 } else if t < 20.0 { 1.0 - 0.45 * (t - 14.0) / 6.0 } else { 0.55 };
-        let level = faces.iter().sum::<f32>() / 4.0;
+        let faces_now = &faces[..n_faces];
+        let level = faces_now.iter().sum::<f32>() / n_faces as f32;
         let seated = t >= 4.0 && !(40.0..43.0).contains(&t);
         let shld = if !generators_on {
             AnnunciatorState::Off
-        } else if faces.iter().any(|f| *f <= 0.0) {
+        } else if faces_now.iter().any(|f| *f <= 0.0) {
             AnnunciatorState::MajorFlashing
         } else if level < 0.5 {
             AnnunciatorState::MinorFlashing
@@ -159,7 +176,7 @@ fn scenario(name: &str, class: &str) -> Vec<TelemetryStreamResponse> {
                     name: name.into(),
                     class_name: class.into(),
                     health: Some(health),
-                    shields: Some(VehicleShields { level, faces: faces.to_vec() }),
+                    shields: Some(VehicleShields { level, faces: faces_now.to_vec() }),
                     power: Some(VehiclePowerState {
                         powerplants: reactor_on,
                         shield_generators: generators_on,

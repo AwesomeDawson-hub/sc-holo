@@ -34,6 +34,7 @@ mod bridge;
 mod camera;
 mod bubble;
 mod catalog;
+mod faces;
 mod selector;
 mod shell;
 mod shipmatch;
@@ -325,6 +326,8 @@ struct State {
     /// Ship the saved / automatic match chose, to tell a hand pick apart.
     matched_ship: Option<catalog::Ship>,
     overrides: Vec<(String, String)>,
+    /// Shield face count per ship, learned from the game.
+    faces: faces::Faces,
 
     /// Turn about the vertical axis (radians).
     yaw: f32,
@@ -656,6 +659,16 @@ impl State {
                 hug * 100.0
             );
             self.set_model(&mesh, ship.label(), hug)?;
+            if !self.live {
+                // No game data: show the layout the game reported for this ship before.
+                let n = self.faces.get(&ship.url).unwrap_or(faces::DEFAULT);
+                if self.ship.status.shields.as_ref().map(|s| s.faces.len()) != Some(n) {
+                    let mut s = self.ship.status.clone();
+                    s.shields = status::ShipStatus::full(n).shields;
+                    self.ship.apply(s);
+                    log!("shield faces: {} shown with {n}{}", ship.label(), if self.faces.get(&ship.url).is_some() { " (from the game)" } else { " (default)" });
+                }
+            }
             self.shown_ship = Some(ship);
         }
         self.auto_match();
@@ -871,6 +884,7 @@ impl State {
             self.motion_log_at = Instant::now();
             log!("motion: {}  <- {}", self.motion.describe(), snap.flight_debug); // twice a second
         }
+        let real_game = !snap.game_mode.is_empty();
         let Some(v) = snap.vehicle else {
             if self.seated != Some(false) {
                 self.seated = Some(false);
@@ -913,6 +927,19 @@ impl State {
         };
         if self.ship.apply(new) {
             self.dirty = true;
+        }
+        // Learn this ship's shield layout, by class and (when the model on
+        // screen is the automatic match) by catalogue page.
+        // Not from the test game, whose layouts are made up.
+        if let Some(n) = self.ship.status.shields.as_ref().map(|s| s.faces.len()).filter(|_| real_game) {
+            if self.faces.record(&v.class_name, n) {
+                log!("shield faces: {} has {n}", v.class_name);
+            }
+            if let (Some(m), Some(shown)) = (&self.matched_ship, &self.shown_ship) {
+                if !self.manual_pick && m.url == shown.url && self.faces.record(&m.url, n) {
+                    log!("shield faces: {} has {n}", m.label());
+                }
+            }
         }
     }
 
@@ -1270,6 +1297,7 @@ impl App {
             match_note: String::new(),
             matched_ship: None,
             overrides: shipmatch::load_overrides(),
+            faces: faces::Faces::load(),
             mesh,
             program,
             timer: GpuTimer::new(),
