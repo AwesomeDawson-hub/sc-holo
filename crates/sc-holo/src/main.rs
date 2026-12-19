@@ -17,6 +17,7 @@
 //!   , .        hull health -/+ 10 %
 //!   F          shield layout 4 faces → 2 → 1 → none
 //!   R          restore shields and health      P   shield power on/off
+//!   O          whole ship power off/on (hull dims, shields off; fades back in on power-up)
 //!   A          shield warning light: none → minor → minor flashing → major → major flashing
 //!   G          simulated regen on/off (on: 2.5 s pause after a hit, 6 s after a
 //!              collapse, then +10 %/s back to full)
@@ -83,12 +84,16 @@ const DRAG_RAD_PER_PIXEL: f32 = 0.008;
 /// half out); 1 = the back of the bubble on the surface (all of it in front).
 /// The old fixed focus of -0.7 put the surface in front of the centre, which
 /// is why the ship looked embedded.
-const DEFAULT_POP: f32 = 0.3;
+/// Negative sinks the ship behind the surface: sharper on the Go (user-tuned
+/// 2026-12-18: -30 % looked clearer than +30 %).
+const DEFAULT_POP: f32 = -0.3;
 const POP_STEP: f32 = 0.1;
 /// Slightly flattened to reduce blur at the nose/tail when they point at the viewer.
 const DEFAULT_DEPTHINESS: f32 = 0.6;
-/// Tuned on the Go with the Mercury (2026-12-18): pop 30 %, depthiness 0.6, size 1.3.
+/// Tuned on the Go with the Mercury (2026-12-18): depthiness 0.6, size 1.3.
 const DEFAULT_MODEL_SIZE: f32 = 1.3;
+/// Bubble brightness (B cycles 100 / 60 / 30 / 150 %); user-tuned to 30 % on 2026-12-18.
+const DEFAULT_BUBBLE_OPACITY: f32 = 0.3;
 const QUILT_SCALES: [f32; 5] = [1.0, 0.85, 0.75, 0.6, 0.5];
 /// Bridge does not hold the last quilt (2026-12-18: the Go went blank when
 /// nothing was sent), so the cached quilt is re-sent without re-rendering.
@@ -449,7 +454,7 @@ impl State {
 
     /// Hull (tinted by health) then the shield bubble, for one view.
     fn draw_scene(&self, model: Mat4, view: Mat4, proj: Mat4) {
-        let color = status::health_color(self.ship.status.health.map(|_| self.ship.shown_health));
+        let color = status::health_color(self.ship.status.health.map(|_| self.ship.shown_health)) * self.ship.hull_brightness();
         render::draw(
             &self.program,
             &self.mesh,
@@ -868,6 +873,7 @@ impl State {
                 telemetry::Annunciator::Major { flashing } => status::Alert::Major { flashing },
                 _ => status::Alert::None,
             },
+            ship_powered: v.powerplants.unwrap_or(true),
         };
         if self.ship.apply(new) {
             self.dirty = true;
@@ -1022,6 +1028,17 @@ impl State {
                         });
                         return Ok(());
                     }
+                    "o" | "O" => {
+                        // Whole ship off/on: the power plant, and the shields with it.
+                        self.test_status(|s| {
+                            s.ship_powered = !s.ship_powered;
+                            let on = s.ship_powered;
+                            if let Some(sh) = &mut s.shields {
+                                sh.powered = on;
+                            }
+                        });
+                        return Ok(());
+                    }
                     "a" | "A" => {
                         self.test_status(|s| s.alert = s.alert.cycle());
                         return Ok(());
@@ -1038,10 +1055,10 @@ impl State {
                     }
                     "b" | "B" => {
                         self.bubble_opacity = match self.bubble_opacity {
+                            o if o > 1.2 => 1.0,
                             o if o > 0.9 => 0.6,
                             o if o > 0.5 => 0.3,
-                            o if o > 0.2 => 1.5,
-                            _ => 1.0,
+                            _ => 1.5,
                         };
                         log!("bubble brightness {:.0}%", self.bubble_opacity * 100.0);
                     }
@@ -1175,7 +1192,7 @@ impl App {
                 }
                 s
             }),
-            bubble_opacity: 1.0,
+            bubble_opacity: DEFAULT_BUBBLE_OPACITY,
             motion: motion::Motion::new(),
             regen_sim: true,
             regen_hit_at: [None; 4],

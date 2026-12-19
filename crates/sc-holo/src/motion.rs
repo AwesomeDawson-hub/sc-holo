@@ -163,6 +163,7 @@ mod tests {
                 shields: None,
                 shield_generators: None,
                 shield_emitters: None,
+                powerplants: None,
                 shield_annunciator: Annunciator::Unknown,
                 flight: Some(Flight { heading, vertical_speed: vs, g: Some(g) }),
             }),

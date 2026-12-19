@@ -46,6 +46,8 @@ pub struct Vehicle {
     /// `None` when the frame has no power block.
     pub shield_generators: Option<bool>,
     pub shield_emitters: Option<bool>,
+    /// Power plant (reactor) on; `None` when the frame has no power block.
+    pub powerplants: Option<bool>,
     pub shield_annunciator: Annunciator,
     /// Flight instruments, when the frame has them.
     pub flight: Option<Flight>,
@@ -93,6 +95,7 @@ fn snapshot(frame: &TelemetryStreamResponse) -> Snapshot {
         shields: s.shields.as_ref().map(|sh| (sh.level, sh.faces.clone())),
         shield_generators: s.power.as_ref().map(|p| p.shield_generators),
         shield_emitters: s.power.as_ref().map(|p| p.shield_emitters),
+        powerplants: s.power.as_ref().map(|p| p.powerplants),
         shield_annunciator: s.annunciators.as_ref().map_or(Annunciator::Unknown, |a| a.shld.into()),
         flight: s.flight.as_ref().and_then(|f| f.instruments.as_ref()).map(|i| Flight {
             heading: i.heading,

@@ -141,7 +141,7 @@ Telemetry connection (built 2026-12-18; licence accepted by the user the same da
 Pop-out (2026-12-18): user found the ship "embedded". Cause: focus −0.7 put the zero-parallax plane (the display
 surface) ~1 unit in front of the ship's centre, so most of the ship sat behind it; the ship also touched the frame edges.
 Replaced manual focus with `pop` (surface position behind the centre, in ship radii; default 0.5, focus derived ≈ +0.39
-at depthiness 0.8) and shrank the fit to 75 % width. User-tuned defaults on the Go: pop 30 %, depthiness 0.6, model size 1.3 (sharp enough from every side; nose slightly soft).
+at depthiness 0.8) and shrank the fit to 75 % width. User-tuned defaults on the Go: pop 30 %, depthiness 0.6, model size 1.3 (sharp enough from every side; nose slightly soft). Later the same day the user found pop -30 % (ship slightly behind the surface) clearer, and bubble brightness 30 %: both now defaults.
 
 Shield bubble + health tint (built 2026-12-18, test keys only so far):
 - Model orientation: RSI models face **-Z**, +Y up, starboard +X (checked top-down on the Mercury: port-only shield

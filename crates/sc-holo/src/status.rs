@@ -61,6 +61,8 @@ pub struct ShipStatus {
     pub shields: Option<Shields>,
     /// Shield warning light.
     pub alert: Alert,
+    /// Power plant on. Off: the hull hologram dims (shields usually go off too).
+    pub ship_powered: bool,
 }
 
 impl ShipStatus {
@@ -69,6 +71,7 @@ impl ShipStatus {
             health: Some(1.0),
             shields: Some(Shields { level: 1.0, faces: vec![1.0; face_count], powered: true }),
             alert: Alert::None,
+            ship_powered: true,
         }
     }
 }
@@ -77,6 +80,11 @@ impl ShipStatus {
 const CHANGE_EPS: f32 = 0.01;
 /// Flash decay time constant, seconds.
 const FLASH_TAU: f32 = 0.18;
+/// Hull brightness with the power plant off (health colour kept).
+pub const UNPOWERED_BRIGHTNESS: f32 = 0.4;
+/// Power-down fade time constant, and power-up time (systems coming online).
+const POWER_DOWN_TAU: f32 = 0.15;
+const POWER_UP_S: f32 = 1.0;
 /// Easing time constant for shown levels, seconds. Telemetry arrives at 20 Hz;
 /// this turns the steps (hits, regen ticks) into smooth motion.
 const EASE_TAU: f32 = 0.12;
@@ -89,11 +97,13 @@ pub struct ShipView {
     /// Eased per-face levels and health actually drawn.
     pub shown_faces: [f32; 4],
     pub shown_health: f32,
+    /// 0 (power plant off) .. 1 (on), animated.
+    pub shown_power: f32,
 }
 
 impl ShipView {
     pub fn new(status: ShipStatus) -> Self {
-        let mut v = ShipView { status, flash: [0.0; 4], shown_faces: [0.0; 4], shown_health: 1.0 };
+        let mut v = ShipView { status, flash: [0.0; 4], shown_faces: [0.0; 4], shown_health: 1.0, shown_power: 1.0 };
         v.snap();
         v
     }
@@ -113,6 +123,14 @@ impl ShipView {
         let (f, h) = self.targets();
         self.shown_faces = f;
         self.shown_health = h;
+        self.shown_power = if self.status.ship_powered { 1.0 } else { 0.0 };
+    }
+
+    /// Hull brightness factor: dim with the power plant off, eased in on power-up.
+    pub fn hull_brightness(&self) -> f32 {
+        let p = self.shown_power.clamp(0.0, 1.0);
+        let s = p * p * (3.0 - 2.0 * p); // smoothstep: slow start, firm finish
+        UNPOWERED_BRIGHTNESS + (1.0 - UNPOWERED_BRIGHTNESS) * s
     }
 
     /// Applies a new status. Returns true if anything visible changed.
@@ -144,6 +162,7 @@ impl ShipView {
             (a, b) => changed |= a.is_some() != b.is_some(),
         }
         changed |= self.status.alert != new.alert;
+        changed |= self.status.ship_powered != new.ship_powered;
         // Keep sub-threshold drift too, so small steps accumulate correctly.
         self.status = new;
         if relayout {
@@ -174,6 +193,17 @@ impl ShipView {
             active = true;
         } else {
             self.shown_health = th;
+        }
+        if self.status.ship_powered {
+            if self.shown_power < 1.0 {
+                self.shown_power = (self.shown_power + dt / POWER_UP_S).min(1.0);
+                active = true;
+            }
+        } else if self.shown_power > 0.002 {
+            self.shown_power *= (-dt / POWER_DOWN_TAU).exp();
+            active = true;
+        } else {
+            self.shown_power = 0.0;
         }
         for f in &mut self.flash {
             if *f > 0.01 {
@@ -207,4 +237,34 @@ pub fn health_color(health: Option<f32>) -> Vec3 {
         }
     }
     STOPS[4].1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_off_dims_fast_and_power_up_fades_in() {
+        let mut v = ShipView::new(ShipStatus::full(4));
+        assert_eq!(v.hull_brightness(), 1.0);
+        let mut off = v.status.clone();
+        off.ship_powered = false;
+        assert!(v.apply(off.clone()));
+        for _ in 0..30 {
+            v.update(1.0 / 60.0);
+        }
+        assert!((v.hull_brightness() - UNPOWERED_BRIGHTNESS).abs() < 0.01);
+        let mut on = off;
+        on.ship_powered = true;
+        assert!(v.apply(on));
+        for _ in 0..30 {
+            v.update(1.0 / 60.0);
+        }
+        let mid = v.hull_brightness();
+        assert!(mid > UNPOWERED_BRIGHTNESS + 0.05 && mid < 0.95, "half-way {mid}");
+        for _ in 0..40 {
+            v.update(1.0 / 60.0);
+        }
+        assert_eq!(v.hull_brightness(), 1.0);
+    }
 }

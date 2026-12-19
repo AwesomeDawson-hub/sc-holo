@@ -18,6 +18,7 @@
 //! Flying (for lean and shake): 8–14 right turn while firing · 14–17 hard climbing
 //! left pull at 6.5 G · 17–20 dive · 30–36 gentle left turn, stall shaker at
 //! 34–36 · 44–56 S-turns.
+//! Power: 36–39 whole ship off (power plant and shields), back on at 39.
 
 use std::time::Duration;
 
@@ -106,7 +107,8 @@ fn scenario(name: &str, class: &str) -> Vec<TelemetryStreamResponse> {
     let mut t = 0.0f32;
     let mut heading = 90.0f32;
     while t < SECONDS {
-        let generators_on = !(24.0..30.0).contains(&t);
+        let reactor_on = !(36.0..39.0).contains(&t);
+        let generators_on = !(24.0..30.0).contains(&t) && reactor_on;
         // Hits and regen (only while generators run; with them off the faces drain).
         for &(ht, face, dmg) in &hits {
             if ht >= t && ht < t + dt {
@@ -159,7 +161,7 @@ fn scenario(name: &str, class: &str) -> Vec<TelemetryStreamResponse> {
                     health: Some(health),
                     shields: Some(VehicleShields { level, faces: faces.to_vec() }),
                     power: Some(VehiclePowerState {
-                        powerplants: true,
+                        powerplants: reactor_on,
                         shield_generators: generators_on,
                         shield_emitters: generators_on,
                         ..Default::default()
