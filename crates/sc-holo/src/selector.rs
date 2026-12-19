@@ -26,6 +26,12 @@ pub struct LiveInfo {
     pub manual: bool,
     /// Offer "Remember": the model on screen isn't yet the saved one for this ship.
     pub can_remember: bool,
+    /// Live shield faces: (label, strength 0..1, colour sc-holo draws it in).
+    pub shields: Vec<(&'static str, f32, [u8; 3])>,
+    /// Shield generators running.
+    pub shields_powered: bool,
+    /// Hull health 0..1 and the colour the hologram tints the hull.
+    pub hull: Option<(f32, [u8; 3])>,
 }
 
 const PANEL_WIDTH: f32 = 300.0;
@@ -40,6 +46,31 @@ pub fn panel(ui: &mut egui::Ui, sel: &mut Selector, cat: &Catalog, live: Option<
         if let Some(l) = live {
             ui.label(egui::RichText::new(format!("Live game ship: {}", l.name)).color(egui::Color32::from_rgb(120, 200, 255)));
             ui.label(egui::RichText::new(&l.note).small().weak());
+            if !l.shields.is_empty() {
+                // Exact strength per face, in the colour the hologram uses, for
+                // comparing against the game's own shield display.
+                ui.horizontal_wrapped(|ui| {
+                    for (name, v, c) in &l.shields {
+                        ui.label(
+                            egui::RichText::new(format!("{name} {:.0}%", v * 100.0))
+                                .monospace()
+                                .size(16.0)
+                                .color(egui::Color32::from_rgb(c[0], c[1], c[2])),
+                        );
+                    }
+                });
+                if !l.shields_powered {
+                    ui.label(egui::RichText::new("Shield generators off").small().color(egui::Color32::GRAY));
+                }
+            }
+            if let Some((h, c)) = l.hull {
+                ui.label(
+                    egui::RichText::new(format!("Hull {:.0}%", h * 100.0))
+                        .monospace()
+                        .size(16.0)
+                        .color(egui::Color32::from_rgb(c[0], c[1], c[2])),
+                );
+            }
             ui.horizontal(|ui| {
                 if l.can_remember
                     && ui

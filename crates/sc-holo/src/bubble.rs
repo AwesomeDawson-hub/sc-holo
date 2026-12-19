@@ -72,25 +72,37 @@ void main() {
     }
     level = clamp(level, 0.0, 1.0);
 
-    // Colour follows the whole range so even small hits show:
-    // 100 % blue -> 75 % violet -> 50 % amber -> 0 % red.
-    vec3 full = vec3(0.35, 0.62, 1.00);
-    vec3 mid  = vec3(0.75, 0.45, 1.00);
-    vec3 half = vec3(1.00, 0.62, 0.15);
-    vec3 weak = vec3(1.00, 0.20, 0.15);
-    vec3 col = level > 0.75 ? mix(mid, full, (level - 0.75) / 0.25)
-             : level > 0.5  ? mix(half, mid, (level - 0.5) / 0.25)
-             :                mix(weak, half, level / 0.5);
+    // Colour by strength, matched by eye to the game's shield display
+    // (status::shield_rgb8 has the same table for the panel readout):
+    // red up to 60 %, orange 60-78 % (warming slightly), most yellow at
+    // 80-82 %, then washing out to white by 90 %; red darkens below 30 %.
+    vec3 white   = vec3(1.00, 1.00, 1.00);
+    vec3 yellow  = vec3(1.00, 0.85, 0.20);
+    vec3 orange  = vec3(1.00, 0.45, 0.08);
+    vec3 red     = vec3(0.90, 0.08, 0.04);
+    vec3 darkred = vec3(0.45, 0.02, 0.01);
+    vec3 orange2 = vec3(1.00, 0.55, 0.10);
+    vec3 col = level > 0.90 ? white
+             : level > 0.82 ? mix(yellow, white, (level - 0.82) / 0.08)
+             : level > 0.80 ? yellow
+             : level > 0.78 ? mix(orange2, yellow, (level - 0.78) / 0.02)
+             : level > 0.62 ? mix(orange, orange2, (level - 0.62) / 0.16)
+             : level > 0.58 ? mix(red, orange, (level - 0.58) / 0.04)
+             : level > 0.30 ? red
+             :                mix(darkred, red, level / 0.30);
     // The shell hugs the hull, so its rim is thin: the body has to carry the
     // colour too. Every face tints the ship it covers by its strength, and a
     // weak or dead face glows red over it rather than fading out.
-    // Red glow peaks around 10-25 % and fades out as the face empties: a dead
-    // face (no shield there) is only a faint red outline, coming back in as
-    // it starts to regenerate.
+    // Red glow peaks around 10-25 % and fades out as the face empties,
+    // coming back in as it starts to regenerate.
     float present = smoothstep(0.0, 0.12, level);
     float weakness = (1.0 - level) * present;
+    // An empty face (no shield there) is just a thin, faint grey line at the
+    // silhouette, so "shield gone" reads as gone, not as a weak red shield.
+    float thin = pow(1.0 - facing, 8.0);
     float intensity = (rim * (0.6 + 0.9 * level) + 0.35 + 1.1 * weakness) * present
-                    + (1.0 - present) * 0.25 * rim;
+                    + (1.0 - present) * 0.12 * thin;
+    col = mix(vec3(0.55, 0.55, 0.60), col, present);
 
     // Faint seams between faces so the layout reads even at full strength.
     float seam = 0.0;
@@ -114,10 +126,8 @@ void main() {
     col = mix(col, vec3(1.0), 0.45 * flash);
     intensity += flash * (0.8 * rim + 0.5) + ring * 3.0;
 
-    if (uPowered < 0.5) {
-        col = vec3(0.45, 0.45, 0.50);
-        intensity = 0.06 * rim;
-    }
+    // Generators off: no special look. The faces follow the strength the game
+    // reports, so the shield fades as it drains (uPowered kept for later use).
     vec3 rgb = col * intensity * uOpacity;
     // Warning pulse: a band on the silhouette (outermost rim), over everything.
     float outline = pow(1.0 - facing, 6.0);

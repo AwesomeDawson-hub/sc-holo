@@ -310,6 +310,8 @@ struct State {
     /// Last logged frame context (game state, seat, blocks present).
     last_context: Option<String>,
     motion_log_at: Instant,
+    /// Last logged warning lights.
+    last_warnings: String,
 
     // Matching the live game ship to a catalogue model (shipmatch.rs).
     /// The game's class name for the ship we're in.
@@ -479,13 +481,22 @@ impl State {
 
     /// Hull (tinted by health) then the shield bubble, for one view.
     fn draw_scene(&self, model: Mat4, view: Mat4, proj: Mat4) {
-        let color = status::health_color(self.ship.status.health.map(|_| self.ship.shown_health)) * self.ship.hull_brightness();
+        let (boom, fade) = self.ship.destroyed_fx();
+        let color = status::health_color(self.ship.status.health.map(|_| self.ship.shown_health))
+            .lerp(Vec3::new(1.5, 1.35, 1.2), 0.75 * self.ship.hull_flash) // hull hit: white-hot flash
+            .lerp(Vec3::new(1.6, 0.15, 0.08), boom) // destroyed: red flash
+            * self.ship.hull_brightness();
         render::draw(
             &self.program,
             &self.mesh,
             &render::DrawParams { model, view, proj, color, scan_density: self.scan_density() },
         );
-        let (alert_color, alert) = self.ship.status.alert.outline(self.clock.elapsed().as_secs_f32());
+        let (alert_color, mut alert) = self.ship.status.alert.outline(self.clock.elapsed().as_secs_f32());
+        // Shield fully down: the warning outline has no shield to outline (the
+        // game keeps the light on "major" while it's empty).
+        if self.ship.status.shields.as_ref().is_some_and(|s| s.faces.iter().all(|f| *f < 0.02)) {
+            alert = 0.0;
+        }
         if let Some(sh) = &self.ship.status.shields {
             self.bubble.draw(&bubble::BubbleParams {
                 model,
@@ -496,7 +507,7 @@ impl State {
                 powered: sh.powered,
                 forward: SHIP_FORWARD,
                 right: SHIP_RIGHT,
-                opacity: self.bubble_opacity,
+                opacity: self.bubble_opacity * fade,
                 alert_color,
                 alert,
             });
@@ -527,6 +538,19 @@ impl State {
                 can_remember: self.manual_pick
                     && self.shown_ship.is_some()
                     && self.shown_ship.as_ref().map(|s| &s.ctm) != self.matched_ship.as_ref().map(|s| &s.ctm),
+                shields: self.ship.status.shields.as_ref().map_or(Vec::new(), |sh| {
+                    let names: &[&'static str] = match sh.faces.len() {
+                        1 => &["Shield"],
+                        2 => &["Front", "Back"],
+                        _ => &["Front", "Back", "Left", "Right"],
+                    };
+                    names.iter().zip(&sh.faces).map(|(n, v)| (*n, *v, status::shield_rgb8(*v))).collect()
+                }),
+                shields_powered: self.ship.status.shields.as_ref().is_none_or(|s| s.powered),
+                hull: self.ship.status.health.map(|h| {
+                    let c = status::health_color(Some(h));
+                    (h, [(c.x * 255.0) as u8, (c.y * 255.0) as u8, (c.z * 255.0) as u8])
+                }),
             }),
             _ => None,
         };
@@ -884,12 +908,21 @@ impl State {
             self.motion_log_at = Instant::now();
             log!("motion: {}  <- {}", self.motion.describe(), snap.flight_debug); // twice a second
         }
+        if !snap.warnings.is_empty() && self.last_warnings != snap.warnings {
+            log!("warning lights: {} (hull {:?})", snap.warnings, snap.vehicle.as_ref().and_then(|v| v.health));
+            self.last_warnings = snap.warnings.clone();
+        }
         let real_game = !snap.game_mode.is_empty();
         let Some(v) = snap.vehicle else {
             if self.seated != Some(false) {
                 self.seated = Some(false);
                 if self.live {
-                    log!("not at a vehicle's controls: holding the last ship's state");
+                    if self.ship.vehicle_lost() {
+                        log!("vehicle gone right after a hull hit: ship destroyed");
+                        self.dirty = true;
+                    } else {
+                        log!("not at a vehicle's controls: holding the last ship's state");
+                    }
                 }
             }
             return;
@@ -924,9 +957,11 @@ impl State {
                 _ => status::Alert::None,
             },
             ship_powered: v.powerplants.unwrap_or(true),
+            hit_light: v.hit_light,
         };
         if self.ship.apply(new) {
             self.dirty = true;
+            self.preview_dirty = true; // live shield readout in the panel
         }
         // Learn this ship's shield layout, by class and (when the model on
         // screen is the automatic match) by catalogue page.
@@ -1289,6 +1324,7 @@ impl App {
             last_link: None,
             last_context: None,
             motion_log_at: Instant::now(),
+            last_warnings: String::new(),
             live_class: None,
             shown_ship: None,
             manual_pick: false,

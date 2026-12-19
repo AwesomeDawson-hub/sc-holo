@@ -28,6 +28,8 @@ const STALE_AFTER: Duration = Duration::from_secs(2);
 pub struct Snapshot {
     /// Where the player is, for the log: game state and mode, seat, which blocks the frame has.
     pub context: String,
+    /// All warning lights, for the log (power, weapons, thrusters, ...).
+    pub warnings: String,
     /// Game mode id ("SC_Default", "EA_Duel", ...); empty from the test game.
     pub game_mode: String,
     /// Raw flight and force-feedback numbers, for working out what follows turning.
@@ -55,6 +57,8 @@ pub struct Vehicle {
     /// Power plant (reactor) on; `None` when the frame has no power block.
     pub powerplants: Option<bool>,
     pub shield_annunciator: Annunciator,
+    /// "Incoming projectile hit" light: on/flashing while taking fire.
+    pub hit_light: bool,
     /// Flight instruments, when the frame has them.
     pub flight: Option<Flight>,
 }
@@ -103,6 +107,9 @@ fn snapshot(frame: &TelemetryStreamResponse) -> Snapshot {
         shield_emitters: s.power.as_ref().map(|p| p.shield_emitters),
         powerplants: s.power.as_ref().map(|p| p.powerplants),
         shield_annunciator: s.annunciators.as_ref().map_or(Annunciator::Unknown, |a| a.shld.into()),
+        hit_light: s.annunciators.as_ref().is_some_and(|a| {
+            matches!(Annunciator::from(a.hit), Annunciator::Minor { .. } | Annunciator::Major { .. })
+        }),
         flight: s.flight.as_ref().and_then(|f| f.instruments.as_ref()).map(|i| Flight {
             heading: i.heading,
             vertical_speed: i.vertical_speed_indicator,
@@ -150,7 +157,18 @@ fn snapshot(frame: &TelemetryStreamResponse) -> Snapshot {
         ffb.map_or(0.0, |f| f.gunfire),
         ffb.map_or(0.0, |f| f.stick_shaker),
     );
+    let warnings = st.and_then(|s| s.annunciators.as_ref()).map_or(String::new(), |a| {
+        use sc_telemetry_proto::v1::vehicle_annunciator::AnnunciatorState as A;
+        let n = |v: i32| A::try_from(v).map_or("?".to_owned(), |s| {
+            format!("{s:?}").replace("AnnunciatorState", "")
+        });
+        format!(
+            "pwr {} wpn {} thr {} shld {} cool {} qdrv {} radr {} prox {} hit {} misl {}",
+            n(a.pwr), n(a.wpn), n(a.thr), n(a.shld), n(a.cool), n(a.qdrv), n(a.radr), n(a.prox), n(a.hit), n(a.misl)
+        )
+    });
     Snapshot {
+        warnings,
         game_mode: game.map(|g| g.game_mode.clone()).unwrap_or_default(),
         context,
         flight_debug,

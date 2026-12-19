@@ -2,7 +2,10 @@
 //!
 //! The telemetry has no attitude or rotation rates (only unsigned force-feedback
 //! magnitudes), so the lean comes from the two signed values there are:
-//! - bank: how fast the compass heading changes (turning right banks right);
+//! - bank: how fast the compass heading changes (turning right banks right).
+//!   Off (BANK_FROM_HEADING): checked in game, the heading is the direction over
+//!   the planet, not the ship's roll, so it leaned on yaw and on pulls while
+//!   rolled but not on level pulls; in space the heading reads 0.
 //! - nose up/down: the climb rate.
 //! The shake comes from G-load above a threshold, gun recoil and the stall
 //! shaker. All of it is display only: nothing here goes back to the game.
@@ -11,14 +14,16 @@ use glam::{Mat4, Vec3};
 
 use crate::telemetry::Snapshot;
 
+/// Bank from the compass heading's rate of change (off: see above).
+const BANK_FROM_HEADING: bool = false;
 /// Turn rate (deg/s) that gives the full bank.
 const FULL_BANK_TURN_DPS: f32 = 45.0;
 const MAX_BANK_DEG: f32 = 25.0;
 /// Climb rate (m/s) that gives the full nose angle.
-const FULL_NOSE_VS: f32 = 100.0;
+const FULL_NOSE_VS: f32 = 40.0;
 const MAX_NOSE_DEG: f32 = 12.0;
 /// G-load where shaking starts, and the extra G for full shake.
-const SHAKE_FROM_G: f32 = 3.0;
+const SHAKE_FROM_G: f32 = 4.0; // combat flying sits at 3-5 G a lot
 const SHAKE_FULL_EXTRA_G: f32 = 6.0;
 /// Shake at full strength: rotation (deg) and offset (fraction of the scene radius).
 const SHAKE_ROT_DEG: f32 = 1.2;
@@ -86,7 +91,7 @@ impl Motion {
 
         let bank = (self.turn_dps / FULL_BANK_TURN_DPS).clamp(-1.0, 1.0) * MAX_BANK_DEG;
         let nose = (f.vertical_speed / FULL_NOSE_VS).clamp(-1.0, 1.0) * MAX_NOSE_DEG;
-        self.target_bank = bank.to_radians();
+        self.target_bank = if BANK_FROM_HEADING { bank.to_radians() } else { 0.0 };
         self.target_nose = nose.to_radians();
 
         let g = f.g.map_or(0.0, |g| ((g.abs() - SHAKE_FROM_G) / SHAKE_FULL_EXTRA_G).clamp(0.0, 1.0));
@@ -154,6 +159,7 @@ mod tests {
         Snapshot {
             context: String::new(),
             game_mode: String::new(),
+            warnings: String::new(),
             flight_debug: String::new(),
             sequence: t_ms as u64,
             game_time_ms: t_ms,
@@ -168,13 +174,14 @@ mod tests {
                 shield_emitters: None,
                 powerplants: None,
                 shield_annunciator: Annunciator::Unknown,
+                hit_light: false,
                 flight: Some(Flight { heading, vertical_speed: vs, g: Some(g) }),
             }),
         }
     }
 
     #[test]
-    fn right_turn_banks_right_and_climb_lifts_nose() {
+    fn climb_lifts_nose_and_turns_do_not_bank() {
         let mut m = Motion::new();
         // 30 deg/s right turn through north (wrap 350 -> 10), climbing 50 m/s.
         for i in 0..40 {
@@ -182,12 +189,10 @@ mod tests {
             m.apply(&snap(i * 50, h, 50.0, 1.0, 0.0));
             m.update(0.05);
         }
-        assert!(m.bank > 10f32.to_radians(), "bank {}", m.bank.to_degrees());
-        assert!(m.nose > 4f32.to_radians(), "nose {}", m.nose.to_degrees());
+        assert_eq!(m.bank, 0.0, "banking from the heading is off");
+        // 50 m/s is past the 40 m/s for the full nose angle.
+        assert!(m.nose > 10f32.to_radians(), "nose {}", m.nose.to_degrees());
         assert_eq!(m.shake, 0.0);
-        // Starboard wing goes down in a right turn.
-        let wing = m.lean().transform_vector3(Vec3::X);
-        assert!(wing.y < 0.0);
         // Nose (-Z) goes up when climbing.
         assert!(m.lean().transform_vector3(-Vec3::Z).y > 0.0);
     }
@@ -195,7 +200,10 @@ mod tests {
     #[test]
     fn g_and_recoil_shake_then_settle() {
         let mut m = Motion::new();
-        m.apply(&snap(0, 0.0, 0.0, 7.0, 0.0));
+        m.apply(&snap(0, 0.0, 0.0, 3.5, 0.0));
+        m.update(0.5);
+        assert_eq!(m.shake, 0.0, "3.5 G is below the shake threshold");
+        m.apply(&snap(0, 0.0, 0.0, 8.0, 0.0));
         for _ in 0..10 {
             m.update(0.05);
         }
