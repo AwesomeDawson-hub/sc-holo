@@ -8,18 +8,41 @@
 //!   $env:SC_HOLO_PASSPHRASE = "mock-passphrase"
 //!   .\target\release\sc-holo.exe --telemetry-addr <printed address>
 //!
+//! Another ship: `--ship "Anvil F7C Hornet Mk II" ANVL_Hornet_F7C_Mk2` (name, class name).
+//!
 //! Scenario (seconds): 0–4 main menu · 4 seated in a Mercury · 8–11 front shield
 //! under fire until it collapses · 11–14 port then starboard hits · 14–20 hull
 //! damage to 55 % · 24 shield generators off (quantum travel) · 30 on again ·
 //! 40–43 out of the seat · 43–60 seated, shields regenerating.
+//!
+//! Flying (for lean and shake): 8–14 right turn while firing · 14–17 hard climbing
+//! left pull at 6.5 G · 17–20 dive · 30–36 gentle left turn, stall shaker at
+//! 34–36 · 44–56 S-turns.
 
 use std::time::Duration;
 
 use sc_telemetry_mock::MockServer;
 use sc_telemetry_proto::v1::{
-    vehicle_annunciator::AnnunciatorState, FrameHeader, GameFrame, GameState, TelemetryStreamResponse,
-    VehicleAnnunciator, VehicleFrame, VehiclePowerState, VehicleShields, VehicleState,
+    vehicle_annunciator::AnnunciatorState, ForceFeedbackFrame, FrameHeader, GameFrame, GameState, Gauge,
+    TelemetryStreamResponse, VehicleAnnunciator, VehicleFlight, VehicleFlightInstruments, VehicleFrame,
+    VehiclePowerState, VehicleShields, VehicleState,
 };
+
+/// (turn rate deg/s, climb m/s, G, gunfire 0..1, stall shaker 0..1) at time t.
+fn flying(t: f32) -> (f32, f32, f32, f32, f32) {
+    let firing = |a: f32, b: f32| if (a..b).contains(&t) && (t * 10.0) as i32 % 2 == 0 { 0.8 } else { 0.0 };
+    match t {
+        t if (8.0..14.0).contains(&t) => (35.0, 0.0, 2.5, firing(8.0, 11.0), 0.0),
+        t if (14.0..17.0).contains(&t) => (-40.0, 80.0, 6.5, 0.0, 0.0),
+        t if (17.0..20.0).contains(&t) => (0.0, -60.0, 4.0, 0.0, 0.0),
+        t if (30.0..36.0).contains(&t) => (-15.0, 0.0, 1.3, 0.0, if t >= 34.0 { 0.7 } else { 0.0 }),
+        t if (44.0..56.0).contains(&t) => {
+            let r = 40.0 * (std::f32::consts::TAU * (t - 44.0) / 6.0).sin();
+            (r, 0.0, 1.0 + r.abs() / 12.0, 0.0, 0.0)
+        }
+        _ => (0.0, 0.0, 1.0, 0.0, 0.0),
+    }
+}
 
 const HZ: f32 = 20.0;
 const SECONDS: f32 = 60.0;
@@ -49,7 +72,13 @@ fn hits() -> Vec<(f32, usize, f32)> {
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        let frames = scenario();
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let (name, class) = match args.iter().position(|a| a == "--ship") {
+            Some(i) if args.len() > i + 2 => (args[i + 1].clone(), args[i + 2].clone()),
+            _ => ("Crusader Mercury Star Runner".to_owned(), "CRUS_Star_Runner".to_owned()),
+        };
+        println!("ship: {name} ({class})");
+        let frames = scenario(&name, &class);
         let n = frames.len();
         let mock = MockServer::builder()
             .frames(frames)
@@ -66,7 +95,7 @@ fn main() {
     });
 }
 
-fn scenario() -> Vec<TelemetryStreamResponse> {
+fn scenario(name: &str, class: &str) -> Vec<TelemetryStreamResponse> {
     let dt = 1.0 / HZ;
     let hits = hits();
     let mut faces = [1.0f32; 4];
@@ -75,6 +104,7 @@ fn scenario() -> Vec<TelemetryStreamResponse> {
     let mut out = Vec::new();
     let mut step = 0u64;
     let mut t = 0.0f32;
+    let mut heading = 90.0f32;
     while t < SECONDS {
         let generators_on = !(24.0..30.0).contains(&t);
         // Hits and regen (only while generators run; with them off the faces drain).
@@ -111,8 +141,12 @@ fn scenario() -> Vec<TelemetryStreamResponse> {
             AnnunciatorState::Nominal
         };
 
+        let (turn, climb, g, gunfire, shaker) = flying(t);
+        heading = (heading + turn * dt).rem_euclid(360.0);
+
         step += 1;
         out.push(TelemetryStreamResponse {
+            force_feedback: seated.then(|| ForceFeedbackFrame { gunfire, stick_shaker: shaker, ..Default::default() }),
             header: Some(FrameHeader { sequence: step, game_time_unix_ms: (t * 1000.0) as i64 }),
             game: Some(GameFrame {
                 state: if t < 4.0 { GameState::FrontEnd } else { GameState::InGame } as i32,
@@ -120,8 +154,8 @@ fn scenario() -> Vec<TelemetryStreamResponse> {
             }),
             vehicle: seated.then(|| VehicleFrame {
                 state: Some(VehicleState {
-                    name: "Crusader Mercury Star Runner".into(),
-                    class_name: "CRUS_Star_Runner".into(),
+                    name: name.into(),
+                    class_name: class.into(),
                     health: Some(health),
                     shields: Some(VehicleShields { level, faces: faces.to_vec() }),
                     power: Some(VehiclePowerState {
@@ -131,6 +165,16 @@ fn scenario() -> Vec<TelemetryStreamResponse> {
                         ..Default::default()
                     }),
                     annunciators: Some(VehicleAnnunciator { shld: shld as i32, ..Default::default() }),
+                    flight: Some(VehicleFlight {
+                        instruments: Some(VehicleFlightInstruments {
+                            speed: 180.0,
+                            heading,
+                            vertical_speed_indicator: climb,
+                            g_meter: Some(Gauge { current: g, max: g }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
             }),

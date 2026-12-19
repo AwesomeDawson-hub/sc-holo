@@ -27,6 +27,11 @@ const STALE_AFTER: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub sequence: u64,
+    /// Game time of the frame (ms), for rates such as turn speed.
+    pub game_time_ms: i64,
+    /// Recoil and stall-warning shaker (0..1), from the force-feedback block.
+    pub gunfire: f32,
+    pub stick_shaker: f32,
     /// `None` when not seated at a vehicle's controls (on foot, turret, passenger, menus).
     pub vehicle: Option<Vehicle>,
 }
@@ -42,6 +47,18 @@ pub struct Vehicle {
     pub shield_generators: Option<bool>,
     pub shield_emitters: Option<bool>,
     pub shield_annunciator: Annunciator,
+    /// Flight instruments, when the frame has them.
+    pub flight: Option<Flight>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Flight {
+    /// Compass heading, degrees 0..360.
+    pub heading: f32,
+    /// Climb (+) or descent (-), m/s.
+    pub vertical_speed: f32,
+    /// Current G-load, when the ship has a G-meter.
+    pub g: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +94,20 @@ fn snapshot(frame: &TelemetryStreamResponse) -> Snapshot {
         shield_generators: s.power.as_ref().map(|p| p.shield_generators),
         shield_emitters: s.power.as_ref().map(|p| p.shield_emitters),
         shield_annunciator: s.annunciators.as_ref().map_or(Annunciator::Unknown, |a| a.shld.into()),
+        flight: s.flight.as_ref().and_then(|f| f.instruments.as_ref()).map(|i| Flight {
+            heading: i.heading,
+            vertical_speed: i.vertical_speed_indicator,
+            g: i.g_meter.as_ref().map(|g| g.current),
+        }),
     });
-    Snapshot { sequence, vehicle }
+    let ff = frame.force_feedback.as_ref();
+    Snapshot {
+        sequence,
+        game_time_ms: frame.header.as_ref().map_or(0, |h| h.game_time_unix_ms),
+        gunfire: ff.map_or(0.0, |f| f.gunfire),
+        stick_shaker: ff.map_or(0.0, |f| f.stick_shaker),
+        vehicle,
+    }
 }
 
 /// Connection state shown in the window title and the log.

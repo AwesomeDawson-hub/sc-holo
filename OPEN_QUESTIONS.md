@@ -92,6 +92,36 @@ The handoff summary was incomplete. The stream (`TelemetryStream`, ~20 Hz) has t
   `server.game.telemetry.debug.displayinfo`. It's useful for measuring sc-holo's in-game FPS impact.
 - RPCs besides the stream: `TriggerGameAction` / `ListTriggerableActions` (StarDeck buttons). sc-holo doesn't need them.
 
+Automatic ship matching (built 2026-12-18, `shipmatch.rs`): the game's vehicle `name` + `class_name` are scored
+against the catalogue by word overlap (manufacturer words/codes dropped, Mk variants unified, the page URL's words
+count, e.g. "Mercury" <- crusader-mercury-star-runner). It must beat the runner-up clearly, else nothing switches and
+the panel says to pick by hand. A hand pick while seated pauses auto-matching; "Remember for this ship" saves
+`CLASS_NAME = "/pledge/ships/..."` to `ship-map.toml`, which wins over automatic matching. Verified with the mock
+(`--ship "Anvil F7C Hornet Mk II" ANVL_Hornet_F7C_Mk2`) and unit tests on the real catalogue. Real class names are
+still to be seen in game.
+
+Motion data in 5.0.4 (for driving the hologram's pose): NO attitude (pitch/roll angles), position or angular
+velocity. There is: `VehicleFlightInstruments` (speed, G-meter current/peak, vertical speed, compass heading 0-360,
+altitude, boost) and `ForceFeedbackFrame` (per-axis resistance/damping for pitch/roll/yaw and lateral/longitudinal/
+vertical, gunfire recoil, stick shaker). Usable for effects (tilt/lean from feedback, shake on recoil, heading spin),
+not a true orientation mirror. Force-feedback values are unsigned magnitudes, so they can't give turn direction.
+Built (`motion.rs`, key L toggles): bank from the compass-heading rate (45 deg/s -> full 25 deg), nose from climb
+rate (100 m/s -> 12 deg), shake from G above 3 (full at 9 G), gun recoil and the stall shaker. Verified against the
+mock's scripted manoeuvres. To check in game: whether `heading` is meaningful in space (it may only be a planetary
+compass, in which case banking would only work near planets) and whether the G-meter reads as expected.
+
+Ship selector (built 2026-12-18): egui panel in the preview window (search, list by manufacturer; picking a ship
+downloads its model to `models/ships/` on first use and swaps it in). The list comes from RSI's GraphQL and is cached
+in `models/catalog.json` (Refresh list re-fetches). Findings:
+- **RSI paging quirk:** asking for `manufacturer { name }` in the ship query changes the paging order, so 16 ships
+  repeat and 16 never appear (240 of 256). The minimal query (id, title, url, media.ctm) returns all 256 exactly once.
+  So the list is fetched minimal, then manufacturers come from a separate query at page sizes 30/25/15/10 until all
+  are covered (one ship still has none: listed under "Other"). Page size is capped at 30; schema lookups are blocked.
+- 256 ships, 250 with models. Dedupe by store `id` (unique), not URL.
+- egui 0.38 has no fonts unless the `default_fonts` feature is on (text showed as boxes). Bridge shares our GL
+  context, so egui's texture/pixel-store state is reset before each UI paint.
+- The selector is manual; matching the live `class_name` to a model is still to do (sync tool / mapping table).
+
 Telemetry connection (built 2026-12-18; licence accepted by the user the same day):
 - Uses CIG's `sc-telemetry-client` + `sc-telemetry-proto` (git, tag sc-5.0.4) on a current-thread tokio runtime in
   its own thread (`crates/sc-holo/src/telemetry.rs`). Needs protoc on PATH to build. Duplicate sequences are ignored;

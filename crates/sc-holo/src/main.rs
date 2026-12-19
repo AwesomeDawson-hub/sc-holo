@@ -1,4 +1,4 @@
-//! sc-holo proof of concept: one hard-coded ship model, rendered as a quilt and
+﻿//! sc-holo proof of concept: one hard-coded ship model, rendered as a quilt and
 //! handed to Looking Glass Bridge. Static by default: the quilt is re-rendered
 //! only when something changes. Bridge doesn't hold the last frame, so the cached
 //! quilt is re-sent at a keep-alive rate.
@@ -11,6 +11,7 @@
 //!   K          cycle the keep-alive re-send rate (20 / 10 / 5 / 2 / 1 / 0.5 Hz)
 //!   M          mirror the model left/right
 //!   B          bubble brightness (100 / 60 / 30 / 150 %)
+//!   L          lean into turns and shake under G / recoil on/off (live telemetry)
 //! Test keys for health and shields (off once live telemetry arrives; --no-telemetry keeps them):
 //!   Arrows     hit a shield face: Up = front, Down = back, Left = port, Right = starboard
 //!   , .        hull health -/+ 10 %
@@ -25,9 +26,13 @@
 
 #[macro_use]
 mod logging;
+mod motion;
 mod bridge;
 mod camera;
 mod bubble;
+mod catalog;
+mod selector;
+mod shipmatch;
 mod render;
 mod status;
 mod telemetry;
@@ -94,6 +99,8 @@ struct Args {
     model: PathBuf,
     no_bridge: bool,
     no_telemetry: bool,
+    /// Save the whole window (panel included) a few seconds after start-up.
+    save_window: Option<PathBuf>,
     telemetry_addr: String,
     save_quilt: Option<PathBuf>,
     save_preview: Option<PathBuf>,
@@ -114,6 +121,7 @@ fn parse_args() -> Result<Args> {
         model: PathBuf::from("models/mercury_star_runner.ctm"),
         no_bridge: false,
         no_telemetry: false,
+        save_window: None,
         telemetry_addr: telemetry::DEFAULT_ADDR.to_owned(),
         save_quilt: None,
         save_preview: None,
@@ -134,6 +142,7 @@ fn parse_args() -> Result<Args> {
             "--model" => a.model = val()?.into(),
             "--no-bridge" => a.no_bridge = true,
             "--no-telemetry" => a.no_telemetry = true,
+            "--save-window" => a.save_window = Some(val()?.into()),
             "--telemetry-addr" => a.telemetry_addr = val()?,
             "--save-quilt" => a.save_quilt = Some(val()?.into()),
             "--save-preview" => a.save_preview = Some(val()?.into()),
@@ -189,6 +198,11 @@ fn load_model(path: &std::path::Path) -> Result<ctm::Mesh> {
     Ok(mesh)
 }
 
+/// The selector shows a spinner while the catalogue works: keep repainting.
+fn action_pending_ui(cat: &catalog::Catalog) -> bool {
+    cat.busy.is_some()
+}
+
 struct GpuTimer {
     query: u32,
     pending: bool,
@@ -230,6 +244,14 @@ impl GpuTimer {
 
 struct State {
     // Field order = drop order: GL objects before the context, Bridge last-ish.
+    // (The egui painter is destroyed in `Drop for State`, while the context lives.)
+    painter: egui_glow::Painter,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    catalog: catalog::Catalog,
+    selector: selector::Selector,
+    /// The preview window needs a repaint (UI), without re-rendering the quilt.
+    preview_dirty: bool,
     quilt: render::Quilt,
     bubble: bubble::Bubble,
     mesh: render::Mesh,
@@ -247,6 +269,8 @@ struct State {
     /// Health / shields shown (test keys for now, telemetry later).
     ship: status::ShipView,
     bubble_opacity: f32,
+    /// Lean and shake from flight telemetry.
+    motion: motion::Motion,
     /// Simulated shield regen (test mode): on/off, last hit and collapse per face.
     regen_sim: bool,
     regen_hit_at: [Option<Instant>; 4],
@@ -260,6 +284,22 @@ struct State {
     vehicle_name: Option<String>,
     seated: Option<bool>,
     last_link: Option<String>,
+
+    // Matching the live game ship to a catalogue model (shipmatch.rs).
+    /// The game's class name for the ship we're in.
+    live_class: Option<String>,
+    /// Catalogue entry on screen (None: the start-up model).
+    shown_ship: Option<catalog::Ship>,
+    /// A model was picked by hand while in this ship: don't auto-switch.
+    manual_pick: bool,
+    /// (class name, catalogue size) the last match was made for.
+    matched_for: Option<(String, usize)>,
+    /// Matched ship still to load (the catalogue was busy).
+    pending_auto: Option<catalog::Ship>,
+    match_note: String,
+    /// Ship the saved / automatic match chose, to tell a hand pick apart.
+    matched_ship: Option<catalog::Ship>,
+    overrides: Vec<(String, String)>,
 
     /// Turn about the vertical axis (radians).
     yaw: f32,
@@ -279,6 +319,9 @@ struct State {
     dirty: bool,
     save_pending: Option<PathBuf>,
     preview_save_pending: Option<PathBuf>,
+    /// Whole window incl. the selector panel (debugging the UI).
+    window_save_pending: Option<PathBuf>,
+    window_save_at: Option<(Instant, PathBuf)>,
     exit_after_save: bool,
     resend_idx: usize,
     last_send: Instant,
@@ -295,13 +338,54 @@ struct State {
     stat_gpu_n: u32,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        self.painter.destroy();
+    }
+}
+
+/// Model scale that fits the ship and its bubble in the Go's frame, and the
+/// resulting scene radius (for pop-out).
+fn fit_model(camera: &camera::LkgCamera, settings: &bridge::DisplaySettings, mesh: &render::Mesh, bubble: &bubble::Bubble) -> (f32, f32) {
+    let half_h = camera.visible_half_height();
+    let half_w = half_h * settings.display_aspect;
+    let spin_r = bubble.radii.x.max(bubble.radii.z).max(mesh.radius_xz);
+    let fit = (0.75 * half_w / spin_r.max(1e-3)).min(0.65 * half_h / bubble.radii.y.max(1e-3));
+    (fit, spin_r * fit)
+}
+
 impl State {
+    /// Swaps in a new ship model (from the selector).
+    fn set_model(&mut self, cpu: &ctm::Mesh, label: String) -> Result<()> {
+        let mesh = render::Mesh::upload(cpu);
+        let bubble = bubble::Bubble::new(mesh.center, mesh.extent * 0.5)?;
+        let (fit, radius) = fit_model(&self.camera, &self.settings, &mesh, &bubble);
+        log!(
+            "model {label}: {} vertices, {} triangles, extent {:?}, fit scale {fit:.5}",
+            cpu.positions.len(),
+            cpu.triangle_count(),
+            mesh.extent
+        );
+        self.mesh = mesh;
+        self.bubble = bubble;
+        self.fit_scale = fit;
+        self.scene_radius = radius;
+        self.selector.current = label;
+        self.dirty = true;
+        Ok(())
+    }
+
     fn model_matrix(&self) -> Mat4 {
         let mirror = if self.mirror { Vec3::new(-1.0, 1.0, 1.0) } else { Vec3::ONE };
         // Camera looks along +Z from -Z (see camera.rs), so a negative X rotation
         // tips the ship's top towards the viewer: seen from above.
-        Mat4::from_rotation_x(-self.pitch)
+        // Lean and shake act in the ship's own frame, under the view turn.
+        let (shake_rot, shake_off) = self.motion.shake(self.scene_radius * self.model_size);
+        Mat4::from_translation(shake_off)
+            * Mat4::from_rotation_x(-self.pitch)
             * Mat4::from_rotation_y(self.yaw)
+            * shake_rot
+            * self.motion.lean()
             * Mat4::from_scale(mirror * self.fit_scale * self.model_size)
             * Mat4::from_translation(-self.mesh.center)
     }
@@ -394,24 +478,119 @@ impl State {
         14.0 / (self.mesh.half_height * 2.0).max(1e-3)
     }
 
+    /// Preview window: the selector panel plus a 2D view of the ship in the
+    /// space left over (at the Go's aspect ratio).
     fn render_preview(&mut self) {
         let size = self.window.inner_size();
+        let (w, h) = (size.width as i32, size.height as i32);
+        if w == 0 || h == 0 {
+            return;
+        }
+
+        // UI pass first: it decides where the 3D view goes.
+        let raw = self.egui_state.take_egui_input(&self.window);
+        let live = match (&self.vehicle_name, self.live) {
+            (Some(name), true) => Some(selector::LiveInfo {
+                name: name.clone(),
+                note: self.match_note.clone(),
+                manual: self.manual_pick,
+                can_remember: self.manual_pick
+                    && self.shown_ship.is_some()
+                    && self.shown_ship.as_ref().map(|s| &s.ctm) != self.matched_ship.as_ref().map(|s| &s.ctm),
+            }),
+            _ => None,
+        };
+        let mut action = None;
+        let mut area = egui::Rect::NOTHING;
+        let sel = &mut self.selector;
+        let cat = &self.catalog;
+        let mut out = self.egui_ctx.run_ui(raw, |ui| {
+            let (a, r) = selector::panel(ui, sel, cat, live.as_ref());
+            action = a;
+            area = r;
+        });
+        let ppp = out.pixels_per_point;
+
+        // Largest rect with the Go's aspect inside the free area, centred.
+        let (ax, ay) = (area.min.x * ppp, area.min.y * ppp);
+        let (aw, ah) = ((area.width() * ppp).max(1.0), (area.height() * ppp).max(1.0));
+        let aspect = self.settings.display_aspect;
+        let (vw, vh) = if aw / ah > aspect { (ah * aspect, ah) } else { (aw, aw / aspect) };
+        let vx = (ax + (aw - vw) / 2.0).round() as i32;
+        let vy_top = ay + (ah - vh) / 2.0;
+        let vy = (h as f32 - vy_top - vh).round() as i32; // GL origin is bottom-left
+        let (vw, vh) = (vw.round() as i32, vh.round() as i32);
+
         let model = self.model_matrix();
         let (view, proj) = self.camera.view_projection(0.5, false, self.depthiness, self.focus());
         unsafe {
             gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
-            gl::Viewport(0, 0, size.width as i32, size.height as i32);
-            render::begin_scene(&self.program, &self.mesh);
+            render::begin_scene(&self.program, &self.mesh); // also resets egui's GL state
+            gl::Viewport(0, 0, w, h);
             gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+            gl::Viewport(vx, vy, vw, vh);
         }
         self.draw_scene(model, view, proj);
         if let Some(path) = self.preview_save_pending.take() {
-            match render::save_framebuffer_png(0, size.width as i32, size.height as i32, &path) {
+            match render::save_framebuffer_region_png(0, vx, vy, vw, vh, &path) {
                 Ok(()) => log!("saved preview to {}", path.display()),
                 Err(e) => log!("saving preview failed: {e:#}"),
             }
         }
+
+        self.egui_state.handle_platform_output(&self.window, out.platform_output);
+        let clipped = self.egui_ctx.tessellate(out.shapes, ppp);
+        unsafe {
+            // Bridge renders in this same context and can leave texture/pixel
+            // state behind that garbles egui's font atlas (text as squares).
+            // Put back the defaults egui expects.
+            for unit in 0..8 {
+                gl::BindSampler(unit, 0);
+            }
+            gl::ActiveTexture(gl::TEXTURE0);
+            gl::BindBuffer(gl::PIXEL_UNPACK_BUFFER, 0);
+            gl::BindBuffer(gl::PIXEL_PACK_BUFFER, 0);
+            gl::PixelStorei(gl::UNPACK_ROW_LENGTH, 0);
+            gl::PixelStorei(gl::UNPACK_SKIP_ROWS, 0);
+            gl::PixelStorei(gl::UNPACK_SKIP_PIXELS, 0);
+            gl::PixelStorei(gl::UNPACK_ALIGNMENT, 4);
+            gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+            gl::Viewport(0, 0, w, h);
+            gl::Disable(gl::DEPTH_TEST);
+            gl::Disable(gl::CULL_FACE);
+            gl::Disable(gl::STENCIL_TEST);
+        }
+        self.painter.paint_and_update_textures([w as u32, h as u32], ppp, &clipped, &mut out.textures_delta);
+        if let Some(path) = self.window_save_pending.take() {
+            match render::save_framebuffer_png(0, w, h, &path) {
+                Ok(()) => log!("saved window to {}", path.display()),
+                Err(e) => log!("saving window failed: {e:#}"),
+            }
+        }
         let _ = self.surface.swap_buffers(&self.context);
+
+        match action {
+            Some(selector::Action::Load(ship)) => {
+                if self.live_class.is_some() {
+                    // Picked by hand while in a ship: stop auto-switching until
+                    // "Back to automatic" or the ship changes.
+                    self.manual_pick = true;
+                    self.pending_auto = None;
+                    self.match_note = "Picked by hand (automatic matching paused)".into();
+                }
+                self.catalog.load(&ship);
+            }
+            Some(selector::Action::Refresh) => self.catalog.refresh(),
+            Some(selector::Action::Remember) => self.remember_match(),
+            Some(selector::Action::Auto) => {
+                self.manual_pick = false;
+                self.matched_for = None;
+            }
+            None => {}
+        }
+        if action_pending_ui(&self.catalog) {
+            self.preview_dirty = true;
+        }
     }
 
     /// Hands the current quilt texture to Bridge (no rendering).
@@ -439,12 +618,23 @@ impl State {
             self.dirty = true;
         }
         self.poll_telemetry();
+        if let Some((ship, mesh)) = self.catalog.poll() {
+            self.set_model(&mesh, ship.label())?;
+            self.shown_ship = Some(ship);
+        }
+        self.auto_match();
+        if self.catalog.busy.is_some() || self.egui_ctx.has_requested_repaint() {
+            self.preview_dirty = true;
+        }
         self.simulate_regen(now, dt);
         if self.ship.status.alert.flashing() {
             self.dirty = true; // warning light pulsing
         }
         if self.ship.update(dt) {
             self.dirty = true; // hit flash fading or levels easing
+        }
+        if self.motion.update(dt) {
+            self.dirty = true; // leaning or shaking
         }
         if let Some(ms) = self.timer.poll() {
             self.stat_gpu_ms += ms;
@@ -470,12 +660,23 @@ impl State {
             self.stat_quilts += 1;
             self.render_preview();
             self.dirty = false;
+            self.preview_dirty = false;
 
             if let Some(path) = self.save_pending.take() {
                 self.quilt.save_png(&path)?;
                 log!("saved quilt to {}", path.display());
             }
             exit = self.exit_after_save && self.save_pending.is_none() && self.preview_save_pending.is_none();
+        }
+
+        if self.window_save_at.as_ref().is_some_and(|(t, _)| now >= *t) {
+            let (_, p) = self.window_save_at.take().unwrap();
+            self.window_save_pending = Some(p);
+            self.preview_dirty = true;
+        }
+        if self.preview_dirty {
+            self.preview_dirty = false;
+            self.render_preview();
         }
 
         let elapsed = self.stat_start.elapsed().as_secs_f32();
@@ -625,6 +826,10 @@ impl State {
             self.last_link = Some(link);
         }
         let Some(snap) = self.telemetry.poll() else { return };
+        self.motion.apply(&snap);
+        if snap.vehicle.is_some() && snap.sequence % 20 == 0 {
+            log!("motion: {}", self.motion.describe()); // about once a second
+        }
         let Some(v) = snap.vehicle else {
             if self.seated != Some(false) {
                 self.seated = Some(false);
@@ -647,6 +852,13 @@ impl State {
             log!("vehicle: {} ({})", v.name, v.class_name);
             self.vehicle_name = Some(v.name.clone());
         }
+        if self.live_class.as_deref() != Some(v.class_name.as_str()) {
+            // A different ship: match it afresh.
+            self.live_class = Some(v.class_name.clone());
+            self.manual_pick = false;
+            self.matched_for = None;
+            self.preview_dirty = true;
+        }
         let powered = v.shield_generators.unwrap_or(true) && v.shield_emitters.unwrap_or(true);
         let new = status::ShipStatus {
             health: v.health,
@@ -659,6 +871,63 @@ impl State {
         };
         if self.ship.apply(new) {
             self.dirty = true;
+        }
+    }
+
+    /// Shows the catalogue model for the ship the game reports: a saved match
+    /// from ship-map.toml, else the automatic one. Re-runs when the ship or the
+    /// catalogue changes; does nothing after a hand pick.
+    fn auto_match(&mut self) {
+        let (Some(class), Some(name)) = (self.live_class.clone(), self.vehicle_name.clone()) else { return };
+        if self.manual_pick {
+            return;
+        }
+        if self.catalog.ships.is_empty() {
+            self.match_note = "Waiting for the ship list...".into();
+            return;
+        }
+        let key = (class.clone(), self.catalog.ships.len());
+        if self.matched_for.as_ref() != Some(&key) {
+            self.matched_for = Some(key);
+            self.preview_dirty = true;
+            let (ship, note) = match shipmatch::find(&name, &class, &self.catalog.ships, &self.overrides) {
+                shipmatch::Match::Saved(s) => {
+                    log!("ship match: {name} ({class}) -> {} (saved)", s.label());
+                    (Some(s), "Model: your saved match".to_owned())
+                }
+                shipmatch::Match::Auto { ship, score } => {
+                    log!("ship match: {name} ({class}) -> {} (score {score:.2})", ship.label());
+                    (Some(ship), "Model matched automatically".to_owned())
+                }
+                shipmatch::Match::None { candidates } => {
+                    log!("ship match: no confident match for {name} ({class}); best guesses {candidates:?}");
+                    (None, "No sure model match: pick one below, then Remember".to_owned())
+                }
+            };
+            self.match_note = note;
+            self.matched_ship = ship.clone();
+            self.pending_auto = ship.filter(|s| self.shown_ship.as_ref().map(|x| &x.ctm) != Some(&s.ctm));
+        }
+        if self.pending_auto.is_some() && self.catalog.busy.is_none() {
+            let ship = self.pending_auto.take().unwrap();
+            self.catalog.load(&ship);
+        }
+    }
+
+    /// Saves the model on screen as the one for the live game ship.
+    fn remember_match(&mut self) {
+        let (Some(class), Some(ship)) = (self.live_class.clone(), self.shown_ship.clone()) else { return };
+        match shipmatch::save_override(&class, &ship) {
+            Ok(()) => {
+                log!("ship match saved: {class} -> {}", ship.label());
+                self.overrides = shipmatch::load_overrides();
+                self.manual_pick = false;
+                self.matched_for = None; // re-match: now finds the saved entry
+            }
+            Err(e) => {
+                log!("saving {}: {e:#}", shipmatch::MAP_FILE);
+                self.match_note = format!("Couldn't save {}: {e}", shipmatch::MAP_FILE);
+            }
         }
     }
 
@@ -711,6 +980,10 @@ impl State {
                     "-" => self.model_size = (self.model_size - 0.05).max(0.1),
                     "=" => self.model_size += 0.05,
                     "s" | "S" => self.save_pending = Some(PathBuf::from("out/quilt.png")),
+                    "w" | "W" => {
+                        self.window_save_pending = Some(PathBuf::from("out/window.png"));
+                        self.preview_dirty = true;
+                    }
                     "k" | "K" => {
                         self.resend_idx = (self.resend_idx + 1) % RESEND_HZ.len();
                         log!("keep-alive re-send rate: {} Hz", RESEND_HZ[self.resend_idx]);
@@ -753,6 +1026,11 @@ impl State {
                         self.test_status(|s| s.alert = s.alert.cycle());
                         return Ok(());
                     }
+                    "l" | "L" => {
+                        self.motion.enabled = !self.motion.enabled;
+                        log!("lean and shake {}", if self.motion.enabled { "on" } else { "off" });
+                        return Ok(());
+                    }
                     "g" | "G" if !self.live => {
                         self.regen_sim = !self.regen_sim;
                         log!("simulated shield regen {}", if self.regen_sim { "on" } else { "off" });
@@ -788,7 +1066,7 @@ impl App {
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<State> {
         let attrs = Window::default_attributes()
             .with_title("sc-holo")
-            .with_inner_size(LogicalSize::new(270.0, 480.0));
+            .with_inner_size(LogicalSize::new(640.0, 720.0));
         let template = ConfigTemplateBuilder::new().with_alpha_size(8).with_depth_size(24);
         let (window, gl_config) = DisplayBuilder::new()
             .with_window_attributes(Some(attrs))
@@ -811,6 +1089,19 @@ impl App {
         let context = not_current.make_current(&surface)?;
         gl::load_with(|s| display.get_proc_address(&CString::new(s).unwrap()).cast());
         let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
+        let glow_ctx = std::sync::Arc::new(unsafe {
+            glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s).cast())
+        });
+        let painter = egui_glow::Painter::new(glow_ctx, "", None, false).map_err(|e| anyhow!("egui painter: {e}"))?;
+        let egui_ctx = egui::Context::default();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(painter.max_texture_side()),
+        );
 
         unsafe {
             let ver = std::ffi::CStr::from_ptr(gl::GetString(gl::VERSION).cast());
@@ -851,21 +1142,26 @@ impl App {
         let program = render::Program::new()?;
 
         let camera = camera::LkgCamera::new(settings.viewcone, settings.display_aspect);
-        // Fit: spinning width within ~85% of the visible half-width, height within ~70%.
-        let half_h = camera.visible_half_height();
-        let half_w = half_h * settings.display_aspect;
         // Fit the shield bubble (which encloses the hull) rather than the hull itself.
         let bubble = bubble::Bubble::new(mesh.center, mesh.extent * 0.5)?;
-        let spin_r = bubble.radii.x.max(bubble.radii.z).max(mesh.radius_xz);
-        let fit_scale = (0.75 * half_w / spin_r.max(1e-3)).min(0.65 * half_h / bubble.radii.y.max(1e-3));
-        log!(
-            "model extent {:?}, spin radius {:.1}, fit scale {:.5}; visible half-size {:.2} x {:.2}",
-            mesh.extent, mesh.radius_xz, fit_scale, half_w, half_h
-        );
+        let (fit_scale, scene_radius) = fit_model(&camera, &settings, &mesh, &bubble);
+        log!("model extent {:?}, fit scale {:.5}", mesh.extent, fit_scale);
+        let start_label = self
+            .args
+            .model
+            .file_stem()
+            .map(|s| s.to_string_lossy().replace('_', " "))
+            .unwrap_or_default();
 
         let quilt = render::Quilt::new(1, 1, 1, 1)?; // replaced below
         let now = Instant::now();
         let mut st = State {
+            painter,
+            egui_ctx,
+            egui_state,
+            catalog: catalog::Catalog::open(),
+            selector: selector::Selector { search: String::new(), current: start_label },
+            preview_dirty: true,
             quilt,
             bubble,
             ship: status::ShipView::new({
@@ -880,6 +1176,7 @@ impl App {
                 s
             }),
             bubble_opacity: 1.0,
+            motion: motion::Motion::new(),
             regen_sim: true,
             regen_hit_at: [None; 4],
             regen_collapsed: [false; 4],
@@ -893,6 +1190,14 @@ impl App {
             vehicle_name: None,
             seated: None,
             last_link: None,
+            live_class: None,
+            shown_ship: None,
+            manual_pick: false,
+            matched_for: None,
+            pending_auto: None,
+            match_note: String::new(),
+            matched_ship: None,
+            overrides: shipmatch::load_overrides(),
             mesh,
             program,
             timer: GpuTimer::new(),
@@ -910,13 +1215,15 @@ impl App {
             spinning: self.args.spin,
             mirror: false,
             pop: DEFAULT_POP,
-            scene_radius: spin_r * fit_scale,
+            scene_radius,
             depthiness: DEFAULT_DEPTHINESS,
             model_size: DEFAULT_MODEL_SIZE,
             quilt_scale: self.args.quilt_scale,
             dirty: true,
             save_pending: self.args.save_quilt.clone(),
             preview_save_pending: self.args.save_preview.clone(),
+            window_save_pending: None,
+            window_save_at: self.args.save_window.clone().map(|p| (Instant::now() + Duration::from_secs(8), p)),
             exit_after_save: self.args.exit_after_save,
             resend_idx: 0,
             last_send: now,
@@ -953,6 +1260,12 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(st) = self.state.as_mut() else { return };
+        // The selector panel sees every event first; events it uses (clicks on the
+        // list, typing in the search box) don't reach the 3D controls.
+        let ui = st.egui_state.on_window_event(&st.window, &event);
+        if ui.repaint {
+            st.preview_dirty = true;
+        }
         let res = match event {
             WindowEvent::CloseRequested => {
                 event_loop.exit();
@@ -961,10 +1274,16 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
                     st.surface.resize(&st.context, w, h);
-                    st.dirty = true;
+                    st.preview_dirty = true;
                 }
                 Ok(())
             }
+            // A drag that ends over the panel must still end.
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                st.mouse_button(false);
+                Ok(())
+            }
+            _ if ui.consumed => Ok(()),
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 st.mouse_button(state == ElementState::Pressed);
                 Ok(())

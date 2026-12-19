@@ -243,12 +243,17 @@ impl Quilt {
 
 /// Reads a framebuffer (0 = the window's back buffer) and writes a top-down PNG.
 pub fn save_framebuffer_png(fbo: u32, width: i32, height: i32, path: &std::path::Path) -> Result<()> {
+    save_framebuffer_region_png(fbo, 0, 0, width, height, path)
+}
+
+/// Saves a rectangle of a framebuffer (GL coordinates, origin bottom-left) as PNG.
+pub fn save_framebuffer_region_png(fbo: u32, x: i32, y: i32, width: i32, height: i32, path: &std::path::Path) -> Result<()> {
     let (w, h) = (width as usize, height as usize);
     let mut px = vec![0u8; w * h * 4];
     unsafe {
         gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
         gl::PixelStorei(gl::PACK_ALIGNMENT, 1);
-        gl::ReadPixels(0, 0, width, height, gl::RGBA, gl::UNSIGNED_BYTE, px.as_mut_ptr().cast());
+        gl::ReadPixels(x, y, width, height, gl::RGBA, gl::UNSIGNED_BYTE, px.as_mut_ptr().cast());
         gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
     }
     let mut flipped = vec![0u8; px.len()];
@@ -287,6 +292,11 @@ pub struct DrawParams {
 
 pub fn begin_scene(program: &Program, mesh: &Mesh) {
     unsafe {
+        // The egui painter shares this context and leaves its own state behind.
+        gl::Disable(gl::SCISSOR_TEST);
+        gl::Disable(gl::FRAMEBUFFER_SRGB);
+        gl::ColorMask(gl::TRUE, gl::TRUE, gl::TRUE, gl::TRUE);
+        gl::DepthMask(gl::TRUE);
         gl::Enable(gl::DEPTH_TEST);
         gl::DepthFunc(gl::LEQUAL);
         gl::Disable(gl::CULL_FACE);
