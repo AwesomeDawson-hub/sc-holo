@@ -74,19 +74,16 @@ void main() {
 
     // Colour by strength, matched by eye to the game's shield display
     // (status::shield_rgb8 has the same table for the panel readout):
-    // red up to 60 %, orange 60-78 % (warming slightly), most yellow at
-    // 80-82 %, then washing out to white by 90 %; red darkens below 30 %.
+    // white from 90 %, light orange around 80 %, orange 62-80 %, red from
+    // 58 % down, darkening below 30 %. No yellow: in game it's a pale orange.
     vec3 white   = vec3(1.00, 1.00, 1.00);
-    vec3 yellow  = vec3(1.00, 0.85, 0.20);
+    vec3 pale    = vec3(1.00, 0.72, 0.42);
     vec3 orange  = vec3(1.00, 0.45, 0.08);
     vec3 red     = vec3(0.90, 0.08, 0.04);
     vec3 darkred = vec3(0.45, 0.02, 0.01);
-    vec3 orange2 = vec3(1.00, 0.55, 0.10);
     vec3 col = level > 0.90 ? white
-             : level > 0.82 ? mix(yellow, white, (level - 0.82) / 0.08)
-             : level > 0.80 ? yellow
-             : level > 0.78 ? mix(orange2, yellow, (level - 0.78) / 0.02)
-             : level > 0.62 ? mix(orange, orange2, (level - 0.62) / 0.16)
+             : level > 0.80 ? mix(pale, white, (level - 0.80) / 0.10)
+             : level > 0.62 ? mix(orange, pale, (level - 0.62) / 0.18)
              : level > 0.58 ? mix(red, orange, (level - 0.58) / 0.04)
              : level > 0.30 ? red
              :                mix(darkred, red, level / 0.30);

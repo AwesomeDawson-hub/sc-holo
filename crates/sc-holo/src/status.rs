@@ -472,21 +472,16 @@ mod tests {
 pub fn shield_rgb8(level: f32) -> [u8; 3] {
     let l = level.clamp(0.0, 1.0);
     let white = Vec3::new(1.0, 1.0, 1.0);
-    let yellow = Vec3::new(1.0, 0.85, 0.20);
+    let pale = Vec3::new(1.0, 0.72, 0.42);
     let orange = Vec3::new(1.0, 0.45, 0.08);
     let red = Vec3::new(0.90, 0.08, 0.04);
     let darkred = Vec3::new(0.45, 0.02, 0.01);
-    let orange2 = Vec3::new(1.0, 0.55, 0.10);
     let c = if l > 0.90 {
         white
-    } else if l > 0.82 {
-        yellow.lerp(white, (l - 0.82) / 0.08)
     } else if l > 0.80 {
-        yellow
-    } else if l > 0.78 {
-        orange2.lerp(yellow, (l - 0.78) / 0.02)
+        pale.lerp(white, (l - 0.80) / 0.10)
     } else if l > 0.62 {
-        orange.lerp(orange2, (l - 0.62) / 0.16)
+        orange.lerp(pale, (l - 0.62) / 0.18)
     } else if l > 0.58 {
         red.lerp(orange, (l - 0.58) / 0.04)
     } else if l > 0.30 {

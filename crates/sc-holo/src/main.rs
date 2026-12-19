@@ -6,7 +6,7 @@
 //! Controls (in the small preview window):
 //!   Left-drag  rotate the ship (left/right = turn, up/down = look from above/below)
 //!   Wheel      model size
-//!   Space      start/stop a slow automatic spin
+//!   Space      stop/start the slow automatic spin (on by default; --no-spin starts still)
 //!   1..5       quilt scale 100 / 85 / 75 / 60 / 50 % of Bridge's default
 //!   K          cycle the keep-alive re-send rate (20 / 10 / 5 / 2 / 1 / 0.5 Hz)
 //!   M          mirror the model left/right
@@ -96,6 +96,8 @@ const POP_STEP: f32 = 0.1;
 const DEFAULT_DEPTHINESS: f32 = 0.6;
 /// Tuned on the Go with the Mercury (2026-12-18): depthiness 0.6, size 1.3.
 const DEFAULT_MODEL_SIZE: f32 = 1.3;
+/// RSI's Perseus model as the ship list saves it (4 shield faces, large hull).
+const PERSEUS_MODEL: &str = "models/ships/8734v3ynju5cc.ctm";
 /// Shield shell: 0 = roomy bubble .. 1 = close to the hull. Set per ship from its
 /// size (catalog::Ship::shield_hug: 90 %, capital 100 %); H overrides.
 const DEFAULT_HUG: f32 = catalog::HUG_NORMAL;
@@ -134,7 +136,13 @@ struct Args {
 
 fn parse_args() -> Result<Args> {
     let mut a = Args {
-        model: PathBuf::from("models/mercury_star_runner.ctm"),
+        // Start-up model: the RSI Perseus (downloaded through the ship list),
+        // else the Mercury that came with the first build.
+        model: [PERSEUS_MODEL, "models/mercury_star_runner.ctm"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from(PERSEUS_MODEL)),
         no_bridge: false,
         no_telemetry: false,
         save_window: None,
@@ -143,7 +151,7 @@ fn parse_args() -> Result<Args> {
         save_quilt: None,
         save_preview: None,
         exit_after_save: false,
-        spin: false,
+        spin: true, // no attitude in the telemetry, so a slow spin shows the whole ship
         yaw_deg: None,
         health: None,
         shields: None,
@@ -166,6 +174,7 @@ fn parse_args() -> Result<Args> {
             "--save-preview" => a.save_preview = Some(val()?.into()),
             "--exit" => a.exit_after_save = true,
             "--spin" => a.spin = true,
+            "--no-spin" => a.spin = false,
             "--hug" => a.hug = Some(val()?.parse()?),
             "--yaw" => a.yaw_deg = Some(val()?.parse()?),
             "--health" => a.health = Some(val()?.parse()?),
@@ -187,7 +196,7 @@ fn parse_args() -> Result<Args> {
             "--fps" => a.fps = val()?.parse()?,
             "--quilt-scale" => a.quilt_scale = val()?.parse()?,
             "-h" | "--help" => {
-                println!("sc-holo [--model file.ctm] [--no-bridge] [--spin] [--fps 20] [--quilt-scale 1.0] [--save-quilt q.png] [--save-preview p.png] [--exit]");
+                println!("sc-holo [--model file.ctm] [--no-bridge] [--no-spin] [--fps 20] [--quilt-scale 1.0] [--save-quilt q.png] [--save-preview p.png] [--exit]");
                 std::process::exit(0);
             }
             other => return Err(anyhow!("unknown argument {other}")),
@@ -971,7 +980,10 @@ impl State {
                 log!("shield faces: {} has {n}", v.class_name);
             }
             if let (Some(m), Some(shown)) = (&self.matched_ship, &self.shown_ship) {
-                if !self.manual_pick && m.url == shown.url && self.faces.record(&m.url, n) {
+                // Only once the match is for this ship: right after a ship
+                // change the previous ship's model is still on screen.
+                let matched_now = self.matched_for.as_ref().is_some_and(|(c, _)| c == &v.class_name);
+                if !self.manual_pick && matched_now && m.url == shown.url && self.faces.record(&m.url, n) {
                     log!("shield faces: {} has {n}", m.label());
                 }
             }
@@ -1348,7 +1360,7 @@ impl App {
             pitch: self.args.pitch_deg.unwrap_or(DEFAULT_PITCH_DEG).to_radians(),
             drag_from: None,
             dragging: false,
-            spinning: self.args.spin,
+            spinning: self.args.spin && !self.args.exit_after_save, // one-shot renders stay at the given angle
             mirror: false,
             pop: DEFAULT_POP,
             scene_radius,
