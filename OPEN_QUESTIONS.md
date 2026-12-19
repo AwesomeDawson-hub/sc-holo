@@ -122,6 +122,14 @@ rate (100 m/s -> 12 deg), shake from G above 3 (full at 9 G), gun recoil and the
 mock's scripted manoeuvres. To check in game: whether `heading` is meaningful in space (it may only be a planetary
 compass, in which case banking would only work near planets) and whether the G-meter reads as expected.
 
+Checked in the live game (2026-12-18, Arena Commander "EA_PirateSwarm", Constellation Mk IV Phoenix, 52 samples
+while flying and turning in space): compass `heading` and `vertical_speed_indicator` stayed at exactly 0.0; the
+`force_feedback` block was not sent at all (so no gunfire recoil or stick shaker either); `speed` (144-222 m/s) and
+the G-meter (2.5-5.8 G, cruise already about 2.5 G in that ship) did change. So in space lean has nothing to follow
+and only G-shake works. Still to check: heading and climb rate near or on a planet; whether force feedback needs a
+game option or a force-feedback device. Idea, not built: lean from speed changes (nose up when accelerating, down
+when braking), and maybe a higher G-shake threshold. Turning in space needs CIG to add angular rates or attitude.
+
 Ship selector (built 2026-12-18): egui panel in the preview window (search, list by manufacturer; picking a ship
 downloads its model to `models/ships/` on first use and swaps it in). The list comes from RSI's GraphQL and is cached
 in `models/catalog.json` (Refresh list re-fetches). Findings:
@@ -205,6 +213,11 @@ co-pilot or remote-turret seat gets.
    Note: the proof of concept already has a working Rust MG2 decoder (`crates/ctm`, ~200 lines, 19 ms for the Aurora).
 
 ## Findings
+
+- First live-game run (2026-12-18): real class names differ from the mock's guess (e.g. `RSI_Constellation_Phoenix_GS`,
+  display name "RSI Constellation Mk IV Phoenix", seat `RSI_Constellation_GS_Phoenix_Pilot_...`). Auto-match picked
+  the right model (score 0.90). Shields, health, power and the annunciator all arrive. Vehicle data only comes while
+  seated; sc-holo logs the frame context (game state, mode, seat) whenever it changes.
 
 - Looking Glass Bridge 2.6.3 is at `C:\Program Files\Looking Glass\Looking Glass Bridge 2.6.3\`. Header: `runtime\bridge.h`.
   DLL: `bridge_inproc.dll`. sc-holo loads the newest `Looking Glass Bridge *` folder at runtime (override: `SC_HOLO_BRIDGE_DIR`).
