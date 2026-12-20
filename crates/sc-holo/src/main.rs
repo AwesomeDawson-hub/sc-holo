@@ -1,4 +1,4 @@
-﻿//! sc-holo proof of concept: one hard-coded ship model, rendered as a quilt and
+//! sc-holo proof of concept: one hard-coded ship model, rendered as a quilt and
 //! handed to Looking Glass Bridge. Static by default: the quilt is re-rendered
 //! only when something changes. Bridge doesn't hold the last frame, so the cached
 //! quilt is re-sent at a keep-alive rate.
@@ -513,6 +513,7 @@ impl State {
                 proj,
                 faces: &self.ship.shown_faces[..sh.faces.len().min(4)],
                 flash: self.ship.flash,
+                ripples: self.ship.ripples,
                 powered: sh.powered,
                 forward: SHIP_FORWARD,
                 right: SHIP_RIGHT,
@@ -959,7 +960,15 @@ impl State {
         let powered = v.shield_generators.unwrap_or(true) && v.shield_emitters.unwrap_or(true);
         let new = status::ShipStatus {
             health: v.health,
-            shields: v.shields.map(|(level, faces)| status::Shields { level, faces, powered }),
+            shields: v.shields.map(|(level, faces)| {
+                // The test game always sends four faces; show the layout the
+                // real game reported for the ship on screen.
+                let faces = match self.shown_ship.as_ref().and_then(|s| self.faces.get(&s.url)) {
+                    Some(n) if !real_game => faces::fold(&faces, n),
+                    _ => faces,
+                };
+                status::Shields { level, faces, powered }
+            }),
             alert: match v.shield_annunciator {
                 telemetry::Annunciator::Minor { flashing } => status::Alert::Minor { flashing },
                 telemetry::Annunciator::Major { flashing } => status::Alert::Major { flashing },
@@ -1314,8 +1323,9 @@ impl App {
                 s
             });
             if let Some(f) = &self.args.flash {
-                for (d, v) in view.flash.iter_mut().zip(f) {
-                    *d = *v;
+                for (i, v) in f.iter().enumerate().take(4) {
+                    view.flash[i] = *v;
+                    view.ripples[i][0] = *v;
                 }
             }
             view },

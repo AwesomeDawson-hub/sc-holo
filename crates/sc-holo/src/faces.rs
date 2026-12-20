@@ -65,3 +65,37 @@ impl Faces {
         std::fs::rename(tmp, FILE)
     }
 }
+
+/// Folds quadrant faces (Front, Back, Left, Right) into a smaller layout, for
+/// the test game, which always sends four: 2 = front half / back half (each
+/// side covers both halves, so it counts half to each), 1 = one bubble at the
+/// average. Other counts are returned unchanged.
+pub fn fold(faces: &[f32], n: usize) -> Vec<f32> {
+    if faces.len() != 4 || n == 4 {
+        return faces.to_vec();
+    }
+    match n {
+        1 => vec![faces.iter().sum::<f32>() / 4.0],
+        2 => {
+            let sides = (faces[2] + faces[3]) / 4.0;
+            vec![faces[0] / 2.0 + sides, faces[1] / 2.0 + sides]
+        }
+        _ => faces.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folds_quadrants() {
+        let q = [0.2, 1.0, 0.6, 0.4];
+        assert_eq!(fold(&q, 4), q.to_vec());
+        // Front 0.2 and back 1.0, each with a quarter of left 0.6 and right 0.4.
+        let two = fold(&q, 2);
+        assert!((two[0] - 0.35).abs() < 1e-6 && (two[1] - 0.75).abs() < 1e-6, "{two:?}");
+        assert!((fold(&q, 1)[0] - 0.55).abs() < 1e-6);
+        assert_eq!(fold(&[0.5], 1), vec![0.5]); // already a bubble
+    }
+}

@@ -1,4 +1,4 @@
-﻿//! Ship status shown by the hologram, shaped like the telemetry `VehicleState`
+//! Ship status shown by the hologram, shaped like the telemetry `VehicleState`
 //! (health + shields), plus the hit-flash bookkeeping. Test keys drive it for
 //! now; the telemetry client will call `ShipView::apply` with real frames.
 
@@ -99,6 +99,10 @@ pub struct ShipView {
     pub status: ShipStatus,
     /// Flash intensity per face slot (0..1), decaying.
     pub flash: [f32; 4],
+    /// Hit ripples per face: up to RIPPLES at once, each its own strength
+    /// (1 at the hit, decaying; 0 = free). A new hit takes the weakest slot,
+    /// so rings already travelling keep going and overlap.
+    pub ripples: [[f32; RIPPLES]; 4],
     /// Eased per-face levels and health actually drawn.
     pub shown_faces: [f32; 4],
     pub shown_health: f32,
@@ -112,6 +116,11 @@ pub struct ShipView {
     /// Hull hit flash (0..1), decaying.
     pub hull_flash: f32,
 }
+
+/// Hit ripples that can travel over one face at the same time.
+pub const RIPPLES: usize = 4;
+/// How long one hit wave lasts, seconds (its strength falls evenly 1 -> 0).
+pub const RIPPLE_S: f32 = 1.2;
 
 /// Hull hit flash decay.
 const HULL_FLASH_TAU: f32 = 0.3;
@@ -130,6 +139,7 @@ impl ShipView {
         let mut v = ShipView {
             status,
             flash: [0.0; 4],
+            ripples: [[0.0; RIPPLES]; 4],
             shown_faces: [0.0; 4],
             shown_health: 1.0,
             shown_power: 1.0,
@@ -216,7 +226,13 @@ impl ShipView {
                     // With the generators off the faces drain on their own:
                     // that's not a hit, so no flash.
                     if *c < *o - HIT_EPS && cur.powered {
-                        self.flash[i] = 1.0;
+                        // Full flash for a fresh hit; under sustained fire
+                        // (still flashing) a gentler top-up, not a blinding glow.
+                        self.flash[i] = if self.flash[i] > 0.15 { self.flash[i].max(0.55) } else { 1.0 };
+                        // A new ring in the weakest (oldest) slot.
+                        let slot = &mut self.ripples[i];
+                        let j = (0..RIPPLES).min_by(|a, b| slot[*a].total_cmp(&slot[*b])).unwrap();
+                        slot[j] = 1.0;
                         changed = true;
                     }
                     if (c - o).abs() > CHANGE_EPS {
@@ -244,6 +260,7 @@ impl ShipView {
             // Face layout changed: no easing between unrelated slots.
             self.snap();
             self.flash = [0.0; 4];
+            self.ripples = [[0.0; RIPPLES]; 4];
         }
         changed
     }
@@ -307,6 +324,13 @@ impl ShipView {
                 *f = 0.0;
             }
         }
+        // Hit waves run at an even pace, so the travel is visible.
+        for r in self.ripples.iter_mut().flatten() {
+            if *r > 0.0 {
+                *r = (*r - dt / RIPPLE_S).max(0.0);
+                active = true;
+            }
+        }
         active
     }
 }
@@ -339,6 +363,31 @@ pub fn health_color(health: Option<f32>) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rapid_hits_overlap_instead_of_restarting() {
+        let mut v = ShipView::new(ShipStatus::full(4));
+        let mut s = v.status.clone();
+        // Three hits on the front, 0.2 s apart.
+        for _ in 0..3 {
+            s.shields.as_mut().unwrap().faces[0] -= 0.03;
+            v.apply(s.clone());
+            for _ in 0..4 {
+                v.update(0.05);
+            }
+        }
+        let mut live: Vec<f32> = v.ripples[0].iter().copied().filter(|r| *r > 0.01).collect();
+        live.sort_by(|a, b| b.total_cmp(a));
+        assert_eq!(live.len(), 3, "three rings travelling at once: {live:?}");
+        assert!(live[0] > live[1] && live[1] > live[2], "each at its own stage: {live:?}");
+        // A fifth and sixth hit reuse the oldest slots; no more than RIPPLES at once.
+        for _ in 0..3 {
+            s.shields.as_mut().unwrap().faces[0] -= 0.03;
+            v.apply(s.clone());
+        }
+        assert_eq!(v.ripples[0].iter().filter(|r| **r > 0.01).count(), RIPPLES);
+        assert!(v.ripples[1].iter().all(|r| *r == 0.0), "other faces untouched");
+    }
 
     #[test]
     fn hull_hits_flash_the_hull() {

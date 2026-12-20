@@ -12,8 +12,8 @@
 //!
 //! Ship: an RSI Perseus by default, with the names the real game uses. Another:
 //! `--ship "Anvil F7A Hornet Mk II" ANVL_Hornet_F7A_Mk2` (name, class name).
-//! Shield layout: `--faces 4` (default, quadrant), `--faces 2` (front/back: port hits
-//! land on the front, starboard on the back) or `--faces 1` (one bubble).
+//! Shield layout: `--faces 4` (default, quadrant), `--faces 2` (front/back halves:
+//! side hits alternate between them) or `--faces 1` (one bubble).
 //!
 //! Numbers measured in the live game (Arena Commander, 2026-12-18/19): shields
 //! regenerate ~3 %/s after a ~3 s pause (longer after a collapse), drain ~30 %/s
@@ -227,7 +227,8 @@ fn scenario(name: &str, class: &str, n_faces: usize) -> Vec<TelemetryStreamRespo
             if !in_ship {
                 continue;
             }
-            let f = face_of(h.face);
+            // On a front/back layout a side hit lands on either half: alternate.
+            let f = if n_faces == 2 && h.face >= 2 { next_hit % 2 } else { face_of(h.face) };
             let taken = h.shield.min(faces[f]);
             faces[f] -= taken;
             hull -= h.through + (h.shield - taken) * HULL_SHARE;
