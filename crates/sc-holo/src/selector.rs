@@ -41,6 +41,8 @@ pub struct Conn {
     /// Seconds into the demo, and its length.
     pub demo_pos: f32,
     pub demo_len: f32,
+    /// A Looking Glass display was found (else the ship is shown on this screen only).
+    pub go_found: bool,
     /// No passphrase yet, or the game refused it: show the box.
     pub needs_passphrase: bool,
     /// The box is open because "Change passphrase" was clicked.
@@ -159,7 +161,19 @@ pub fn panel(ui: &mut egui::Ui, sel: &mut Selector, cat: &Catalog, live: Option<
         });
         connection(ui, conn, &mut action);
         ui.separator();
-        ui.label(egui::RichText::new(format!("On the Go: {}", sel.current)).strong());
+        if conn.go_found {
+            ui.label(egui::RichText::new(format!("On the Go: {}", sel.current)).strong());
+        } else {
+            ui.label(egui::RichText::new(format!("Showing: {}", sel.current)).strong());
+            ui.label(
+                egui::RichText::new(
+                    "No Looking Glass found, so the ship is shown on this screen only. \
+                     Monitor mode (F11) fills the screen with it.",
+                )
+                .small()
+                .weak(),
+            );
+        }
         if let Some(l) = live {
             ui.label(egui::RichText::new(format!("Live game ship: {}", l.name)).color(egui::Color32::from_rgb(120, 200, 255)));
             ui.label(egui::RichText::new(&l.note).small().weak());

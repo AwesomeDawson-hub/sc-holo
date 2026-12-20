@@ -1,0 +1,25 @@
+SC-Holo - notices
+=================
+
+SC-Holo is an independent, free, non-commercial fan project. It is not
+endorsed by, supported by or affiliated with Roberts Space Industries Corp.
+or Cloud Imperium Games. Star Citizen, Roberts Space Industries and related
+names are trademarks of Cloud Imperium Rights LLC.
+
+SC-Holo is compatible with Star Citizen's Game Telemetry and is built with
+the Star Citizen SDK (telemetry client, release sc-5.0.4) under the Star
+Citizen Developer Terms and Licence. That licence and the SDK's own notices
+are included in this folder:
+
+  StarCitizen-SDK-LICENSE.txt
+  StarCitizen-SDK-NOTICE.txt
+  StarCitizen-SDK-THIRD_PARTY_NOTICES.txt
+
+Recipients take their licence to the SDK directly from RSI.
+
+No Star Citizen artwork or ship models are included. Ship models are
+downloaded by the app from robertsspaceindustries.com onto your own PC, for
+personal display only.
+
+Looking Glass and Looking Glass Bridge are products of Looking Glass Factory,
+Inc. SC-Holo uses Bridge installed on your PC and does not include it.

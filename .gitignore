@@ -31,3 +31,6 @@ frames*.bin
 Thumbs.db
 .DS_Store
 sc-holo.log
+
+# Release packages (scripts/package.ps1)
+/dist/

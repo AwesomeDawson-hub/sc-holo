@@ -1,3 +1,6 @@
+// Release builds are a windowed app: no console window when double-clicked
+// (everything is logged to sc-holo.log next to the exe instead).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! sc-holo proof of concept: one hard-coded ship model, rendered as a quilt and
 //! handed to Looking Glass Bridge. Static by default: the quilt is re-rendered
 //! only when something changes. Bridge doesn't hold the last frame, so the cached
@@ -17,10 +20,10 @@
 //! Test keys for health and shields (off once live telemetry arrives; --no-telemetry keeps them):
 //!   Arrows     hit a shield face: Up = front, Down = back, Left = port, Right = starboard
 //!   , .        hull health -/+ 10 %
-//!   F          shield layout 4 faces → 2 → 1 → none
+//!   F          shield layout 4 faces â†’ 2 â†’ 1 â†’ none
 //!   R          restore shields and health      P   shield power on/off
 //!   O          whole ship power off/on (hull dims, shields off; fades back in on power-up)
-//!   A          shield warning light: none → minor → minor flashing → major → major flashing
+//!   A          shield warning light: none â†’ minor â†’ minor flashing â†’ major â†’ major flashing
 //!   G          simulated regen on/off (on: 2.5 s pause after a hit, 6 s after a
 //!              collapse, then +10 %/s back to full)
 //!   [ ]        sink in / pop out         ; '   depthiness -/+          - =   model size -/+
@@ -61,7 +64,7 @@ use glutin_winit::{DisplayBuilder, GlWindow};
 use raw_window_handle::HasWindowHandle;
 use std::ffi::CString;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -505,7 +508,7 @@ impl State {
     fn render_quilt(&mut self) {
         let q = &self.quilt;
         // The sample's convention (inverted up, top row first) shows a mirror image
-        // on the Go: Bridge flips tiles vertically, turning the 180°-rolled tiles
+        // on the Go: Bridge flips tiles vertically, turning the 180Â°-rolled tiles
         // into left/right mirrored ones. Mirroring the world here (not the images)
         // undoes that while keeping parallax correct, so the Go matches the preview.
         let model = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)) * self.model_matrix();
@@ -910,7 +913,7 @@ impl State {
 
     fn print_tuning(&self) {
         log!(
-            "pop-out {:.0}%  (focus {:.2})  depthiness {:.2}  model size {:.2}  mirror {}  yaw {:.0}°  pitch {:.0}°",
+            "pop-out {:.0}%  (focus {:.2})  depthiness {:.2}  model size {:.2}  mirror {}  yaw {:.0}Â°  pitch {:.0}Â°",
             self.pop * 100.0,
             self.focus(),
             self.depthiness,
@@ -983,7 +986,7 @@ impl State {
         );
     }
 
-    /// Arrow key → shield face slot in telemetry order (Front, Back, Left, Right).
+    /// Arrow key â†’ shield face slot in telemetry order (Front, Back, Left, Right).
     fn hit_face(&mut self, face: usize) {
         let Some(sh) = &self.ship.status.shields else { return };
         let i = match sh.faces.len() {
@@ -1301,7 +1304,7 @@ impl State {
                         return Ok(());
                     }
                     "f" | "F" => {
-                        // Cycle the shield layout: 4 faces → 2 → 1 → none → 4. Levels reset.
+                        // Cycle the shield layout: 4 faces â†’ 2 â†’ 1 â†’ none â†’ 4. Levels reset.
                         self.test_status(|s| {
                             s.shields = match s.shields.as_ref().map(|sh| sh.faces.len()) {
                                 Some(4) => status::ShipStatus::full(2).shields,
@@ -1554,7 +1557,7 @@ impl App {
             demo: None,
             want_first_ship: first_run,
             game_addr: (!self.args.no_telemetry).then(|| self.args.telemetry_addr.clone()),
-            conn: selector::Conn { demo_len: scenario::SECONDS, ..Default::default() },
+            conn: selector::Conn { demo_len: scenario::SECONDS, go_found: bridge.is_some(), ..Default::default() },
             faces: faces::Faces::load(),
             mesh,
             program,
@@ -1704,6 +1707,24 @@ impl ApplicationHandler for App {
 }
 
 fn main() -> Result<()> {
+    // Keep everything (downloaded ships, passphrase file, log) next to the exe,
+    // however it was started, unless the folder it was started in already
+    // holds SC-Holo's files (the development shortcuts run from the repo).
+    let here_has_files = [catalog::MODELS_DIR, telemetry::LOCAL_CONFIG].iter().any(|f| Path::new(f).exists());
+    if !here_has_files {
+        if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
+            let _ = std::env::set_current_dir(dir);
+        }
+    }
+    let result = run();
+    if let Err(e) = &result {
+        log!("error: {e:#}");
+        error_box(&format!("{e:#}\n\nMore detail is in sc-holo.log next to sc-holo.exe."));
+    }
+    result
+}
+
+fn run() -> Result<()> {
     let args = parse_args()?;
     let event_loop = EventLoop::new()?;
     let mut app = App { args, state: None, error: None };
@@ -1713,5 +1734,15 @@ fn main() -> Result<()> {
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// Without a console a failure would be silent, so show it in a message box.
+fn error_box(msg: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let wide = |t: &str| t.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (text, title) = (wide(msg), wide("SC-Holo could not start"));
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
     }
 }

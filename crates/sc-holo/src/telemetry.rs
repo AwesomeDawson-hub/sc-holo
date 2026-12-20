@@ -297,7 +297,8 @@ impl Telemetry {
             Ok(None) => {
                 log!(
                     "telemetry: no passphrase. Copy it from the game (Options > Comms, FOIP, VR & Head Tracking) into \
-                     {LOCAL_CONFIG} as `passphrase = \"...\"`, or set {PASSPHRASE_ENV}. Test keys stay active."
+                     the passphrase box in the panel (saved to {LOCAL_CONFIG}), or set {PASSPHRASE_ENV}. \
+                     Test keys stay active."
                 );
                 Telemetry { shared, no_passphrase: true, stop }
             }
