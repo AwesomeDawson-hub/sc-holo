@@ -29,8 +29,8 @@ const MAKER_PAGE_SIZES: [u32; 4] = [30, 25, 15, 10];
 const USER_AGENT: &str = "sc-holo (personal Looking Glass ship viewer)";
 
 /// Shield distance ("hug", see shell.rs) by ship size: user-tuned 2026-12-18.
-pub const HUG_NORMAL: f32 = 0.9; // was 0.8; user: small ships needed to be tighter
-pub const HUG_LARGE: f32 = 0.9;
+pub const HUG_NORMAL: f32 = 1.0; // user: every ship closest by default (was 0.8, then 0.9)
+pub const HUG_LARGE: f32 = 1.0;
 pub const HUG_CAPITAL: f32 = 1.0;
 const LARGE_FROM_M: f32 = 60.0;
 const CAPITAL_FROM_M: f32 = 150.0;
