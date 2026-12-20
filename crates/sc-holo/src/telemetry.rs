@@ -6,9 +6,11 @@
 //! arrived since the last call. sc-holo only reads: it never triggers actions.
 //!
 //! The passphrase comes from the `SC_HOLO_PASSPHRASE` environment variable or
-//! from `sc-holo.local.toml` (gitignored). It is never logged.
+//! from `sc-holo.local.toml` (gitignored; the app's passphrase box saves it
+//! there). It is never logged.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -222,7 +224,36 @@ struct Shared {
 pub struct Telemetry {
     shared: Arc<Mutex<Shared>>,
     no_passphrase: bool,
+    /// Set when this is dropped: the client thread hangs up and ends.
+    stop: Arc<AtomicBool>,
 }
+
+impl Drop for Telemetry {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Checks a passphrase typed into the app and saves it to the local config
+/// file, for next time. The value is never logged.
+pub fn save_passphrase(raw: &str) -> Result<Passphrase, String> {
+    let raw = raw.trim();
+    let p = match Passphrase::parse(raw) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Err("Paste the passphrase from the game first.".into()),
+        Err(e) => return Err(format!("That doesn't look like the game's passphrase: {e}")),
+    };
+    let text = format!(
+        "# sc-holo's local settings. Keep this file private: it holds your game\n\
+         # telemetry passphrase (Options > Comms, FOIP, VR & Head Tracking).\n\
+         passphrase = \"{raw}\"\n"
+    );
+    std::fs::write(LOCAL_CONFIG, text).map_err(|e| format!("Couldn't save it to {LOCAL_CONFIG}: {e}"))?;
+    log!("telemetry: passphrase saved to {LOCAL_CONFIG}");
+    Ok(p)
+}
+
+
 
 /// Reads the passphrase from the environment or the local config file.
 /// Returns the source name for logging (never the value).
@@ -257,23 +288,31 @@ impl Telemetry {
     /// link reports `NoPassphrase` (the game always requires one).
     pub fn start(addr: &str) -> Telemetry {
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let passphrase = match load_passphrase() {
+        let stop = Arc::new(AtomicBool::new(false));
+        match load_passphrase() {
             Ok(Some((p, source))) => {
                 log!("telemetry: passphrase from {source}; dialling {addr}");
-                p
+                Self::start_with(addr, p)
             }
             Ok(None) => {
                 log!(
                     "telemetry: no passphrase. Copy it from the game (Options > Comms, FOIP, VR & Head Tracking) into \
                      {LOCAL_CONFIG} as `passphrase = \"...\"`, or set {PASSPHRASE_ENV}. Test keys stay active."
                 );
-                return Telemetry { shared, no_passphrase: true };
+                Telemetry { shared, no_passphrase: true, stop }
             }
             Err(e) => {
                 log!("telemetry: {e}. Test keys stay active.");
-                return Telemetry { shared, no_passphrase: true };
+                Telemetry { shared, no_passphrase: true, stop }
             }
-        };
+        }
+    }
+
+    /// Starts the client thread with this passphrase.
+    pub fn start_with(addr: &str, passphrase: Passphrase) -> Telemetry {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
         let addr = addr.to_owned();
         let thread_shared = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -286,15 +325,56 @@ impl Telemetry {
                         return;
                     }
                 };
-                rt.block_on(run(addr, passphrase, thread_shared));
+                rt.block_on(run(addr, passphrase, thread_shared, thread_stop));
             })
             .expect("spawn telemetry thread");
-        Telemetry { shared, no_passphrase: false }
+        Telemetry { shared, no_passphrase: false, stop }
+    }
+
+    /// The in-app Demo: plays `frames` (20 per second, looping) on the demo
+    /// clock instead of dialling the game. While paused the current frame
+    /// holds and the link stays live.
+    pub fn playback(frames: Vec<TelemetryStreamResponse>, clock: Arc<Mutex<crate::demo::Clock>>) -> Telemetry {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_shared, thread_stop) = (Arc::clone(&shared), Arc::clone(&stop));
+        let hz = crate::scenario::HZ;
+        let length = frames.len() as f32 / hz;
+        std::thread::Builder::new()
+            .name("demo".into())
+            .spawn(move || {
+                let mut last = Instant::now();
+                let mut shown = usize::MAX;
+                while !thread_stop.load(Ordering::Relaxed) && !frames.is_empty() {
+                    std::thread::sleep(Duration::from_secs_f32(1.0 / hz));
+                    let now = Instant::now();
+                    let dt = (now - last).as_secs_f32();
+                    last = now;
+                    let pos = {
+                        let mut c = clock.lock().unwrap();
+                        if !c.paused {
+                            c.pos = (c.pos + dt) % length;
+                        }
+                        c.pos
+                    };
+                    let i = ((pos * hz) as usize).min(frames.len() - 1);
+                    let mut s = thread_shared.lock().unwrap();
+                    s.status = Some(ConnectionStatus::Connected);
+                    s.last_frame_at = Some(now);
+                    if i != shown {
+                        shown = i;
+                        s.latest = Some(snapshot(&frames[i]));
+                        s.fresh = true;
+                    }
+                }
+            })
+            .expect("spawn demo thread");
+        Telemetry { shared, no_passphrase: false, stop }
     }
 
     /// A disabled stand-in (`--no-telemetry`).
     pub fn off() -> Telemetry {
-        Telemetry { shared: Arc::new(Mutex::new(Shared::default())), no_passphrase: false }
+        Telemetry { shared: Arc::new(Mutex::new(Shared::default())), no_passphrase: false, stop: Arc::new(AtomicBool::new(true)) }
     }
 
     /// The newest snapshot if one arrived since the last call.
@@ -326,7 +406,7 @@ impl Telemetry {
     }
 }
 
-async fn run(addr: String, passphrase: Passphrase, shared: Arc<Mutex<Shared>>) {
+async fn run(addr: String, passphrase: Passphrase, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>) {
     let (senders, mut rx) = stream::channels();
     let _task = stream::spawn(
         stream::Dial { addr, passphrase: Some(passphrase), after_rejection: false, fast_until: None },
@@ -336,6 +416,11 @@ async fn run(addr: String, passphrase: Passphrase, shared: Arc<Mutex<Shared>>) {
     let mut last_seq = None;
     loop {
         tokio::select! {
+            // Dropped (switching between the game and the demo, or quitting):
+            // returning ends the runtime, which hangs up the connection.
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                if stop.load(Ordering::Relaxed) { break; }
+            }
             r = rx.frames.changed() => {
                 if r.is_err() { break; }
                 let snap = rx.frames.borrow_and_update().as_ref().map(snapshot);
@@ -353,8 +438,8 @@ async fn run(addr: String, passphrase: Passphrase, shared: Arc<Mutex<Shared>>) {
                 if r.is_err() { break; }
                 let st = rx.status.borrow_and_update().clone();
                 if matches!(st, ConnectionStatus::Unauthenticated) {
-                    log!("telemetry: the game refused the passphrase. Copy the current one from the game's options \
-                          into {LOCAL_CONFIG} and restart sc-holo.");
+                    log!("telemetry: the game refused the passphrase. Paste the current one from the game's options \
+                          into sc-holo's passphrase box.");
                 }
                 shared.lock().unwrap().status = Some(st);
             }

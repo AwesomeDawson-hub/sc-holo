@@ -1,5 +1,5 @@
 # Starts sc-holo on the Looking Glass Go against the test game (the SDK mock
-# server with sc-holo's scripted 60-second scenario). No Star Citizen needed.
+# server with sc-holo's scripted 4-minute Perseus fight). No Star Citizen needed.
 # Reuses a mock this script started earlier if it's still running; restarts
 # sc-holo if it's already open (only one copy can drive the Go).
 #

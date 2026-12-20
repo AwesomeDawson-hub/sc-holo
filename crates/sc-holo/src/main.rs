@@ -25,7 +25,10 @@
 //!              collapse, then +10 %/s back to full)
 //!   [ ]        sink in / pop out         ; '   depthiness -/+          - =   model size -/+
 //!   S          save the current quilt to out/quilt.png
-//!   Esc        quit
+//!   F1         help: every key and setting
+//!   (--demo starts the test game at launch; the panel's Play demo button does the same)
+//!   F11        monitor mode: the ship fills the screen (normal monitor, no depth); --monitor starts in it
+//!   Esc        leave monitor mode / close help; otherwise quit
 
 #[macro_use]
 mod logging;
@@ -34,7 +37,10 @@ mod bridge;
 mod camera;
 mod bubble;
 mod catalog;
+mod demo;
 mod faces;
+mod scenario;
+mod help;
 mod selector;
 mod shell;
 mod shipmatch;
@@ -97,6 +103,11 @@ const DEFAULT_DEPTHINESS: f32 = 0.6;
 /// Tuned on the Go with the Mercury (2026-12-18): depthiness 0.6, size 1.3.
 const DEFAULT_MODEL_SIZE: f32 = 1.3;
 /// RSI's Perseus model as the ship list saves it (4 shield faces, large hull).
+/// Monitor mode: how much larger the ship may be drawn on a wide window than
+/// on the Go (limited so a spinning ship still fits the window's height).
+const MONITOR_ZOOM_MAX: f32 = 1.7;
+/// The ship downloaded on a first run.
+const FIRST_SHIP: &str = "Perseus";
 const PERSEUS_MODEL: &str = "models/ships/8734v3ynju5cc.ctm";
 /// Shield shell: 0 = roomy bubble .. 1 = close to the hull. Set per ship from its
 /// size (catalog::Ship::shield_hug: 90 %, capital 100 %); H overrides.
@@ -123,6 +134,12 @@ struct Args {
     save_preview: Option<PathBuf>,
     exit_after_save: bool,
     spin: bool,
+    /// --monitor: start in monitor mode.
+    monitor: bool,
+    /// --show-help: open the help window at start.
+    show_help: bool,
+    /// --demo: start the test game straight away.
+    demo: bool,
     fps: f32,
     quilt_scale: f32,
     yaw_deg: Option<f32>,
@@ -152,6 +169,9 @@ fn parse_args() -> Result<Args> {
         save_preview: None,
         exit_after_save: false,
         spin: true, // no attitude in the telemetry, so a slow spin shows the whole ship
+        monitor: false,
+        show_help: false,
+        demo: false,
         yaw_deg: None,
         health: None,
         shields: None,
@@ -175,6 +195,9 @@ fn parse_args() -> Result<Args> {
             "--exit" => a.exit_after_save = true,
             "--spin" => a.spin = true,
             "--no-spin" => a.spin = false,
+            "--monitor" => a.monitor = true,
+            "--show-help" => a.show_help = true,
+            "--demo" => a.demo = true,
             "--hug" => a.hug = Some(val()?.parse()?),
             "--yaw" => a.yaw_deg = Some(val()?.parse()?),
             "--health" => a.health = Some(val()?.parse()?),
@@ -221,6 +244,18 @@ fn go_defaults() -> bridge::DisplaySettings {
         output_width: 1440,
         output_height: 2560,
     }
+}
+
+/// A plain dart shape, shown on a first run until a real ship has downloaded.
+fn placeholder_mesh() -> ctm::Mesh {
+    // Nose, tail, then a ring around the body: top, right, bottom, left.
+    let positions = vec![[0.0, 0.0, 10.0], [0.0, 0.0, -8.0], [0.0, 1.6, -3.0], [5.0, 0.0, -5.0], [0.0, -1.0, -3.0], [-5.0, 0.0, -5.0]];
+    let mut indices = Vec::new();
+    for i in 0..4u32 {
+        let (a, b) = (2 + i, 2 + (i + 1) % 4);
+        indices.extend_from_slice(&[0, a, b, 1, b, a]);
+    }
+    ctm::Mesh { positions, indices }
 }
 
 /// RSI models are Y-up (Aurora: 823 wide in X, 373 tall in Y, 1854 long in Z).
@@ -310,6 +345,14 @@ struct State {
     /// Live game data. Once a vehicle frame arrives, test keys and the regen
     /// simulation switch off so they never mix with real values.
     telemetry: telemetry::Telemetry,
+    /// The test game, while the Demo is running.
+    demo: Option<demo::Demo>,
+    /// First run: download FIRST_SHIP once the ship list is in.
+    want_first_ship: bool,
+    /// The game's telemetry address; `None` with --no-telemetry.
+    game_addr: Option<String>,
+    /// The panel's game connection section (passphrase box, demo button).
+    conn: selector::Conn,
     live: bool,
     /// Time base for pulses.
     clock: Instant,
@@ -358,6 +401,10 @@ struct State {
     dirty: bool,
     save_pending: Option<PathBuf>,
     preview_save_pending: Option<PathBuf>,
+    /// Monitor mode: the ship fills the window, full screen, no panel.
+    monitor: bool,
+    /// The help window is open.
+    help_open: bool,
     /// Whole window incl. the selector panel (debugging the UI).
     window_save_pending: Option<PathBuf>,
     /// --hug: fixed shield distance for every ship (else by size).
@@ -564,21 +611,35 @@ impl State {
             }),
             _ => None,
         };
+        self.refresh_conn();
         let mut action = None;
         let mut area = egui::Rect::NOTHING;
+        let monitor = self.monitor;
+        let current = self.selector.current.clone();
         let sel = &mut self.selector;
         let cat = &self.catalog;
+        let help_open = &mut self.help_open;
+        let conn = &mut self.conn;
         let mut out = self.egui_ctx.run_ui(raw, |ui| {
-            let (a, r) = selector::panel(ui, sel, cat, live.as_ref());
-            action = a;
-            area = r;
+            if monitor {
+                area = ui.max_rect();
+                if selector::monitor_overlay(ui, &current, live.as_ref()) {
+                    action = Some(selector::Action::Monitor);
+                }
+            } else {
+                let (a, r) = selector::panel(ui, sel, cat, live.as_ref(), conn);
+                action = a;
+                area = r;
+            }
+            help::window(ui.ctx(), help_open, live.is_some());
         });
         let ppp = out.pixels_per_point;
 
         // Largest rect with the Go's aspect inside the free area, centred.
         let (ax, ay) = (area.min.x * ppp, area.min.y * ppp);
         let (aw, ah) = ((area.width() * ppp).max(1.0), (area.height() * ppp).max(1.0));
-        let aspect = self.settings.display_aspect;
+        // The Go's shape in the window; monitor mode uses the whole window.
+        let aspect = if monitor { aw / ah } else { self.settings.display_aspect };
         let (vw, vh) = if aw / ah > aspect { (ah * aspect, ah) } else { (aw, aw / aspect) };
         let vx = (ax + (aw - vw) / 2.0).round() as i32;
         let vy_top = ay + (ah - vh) / 2.0;
@@ -586,7 +647,18 @@ impl State {
         let (vw, vh) = (vw.round() as i32, vh.round() as i32);
 
         let model = self.model_matrix();
-        let (view, proj) = self.camera.view_projection(0.5, false, self.depthiness, self.focus());
+        // One centred view; in monitor mode shaped like the window.
+        let go_aspect = self.camera.aspect;
+        self.camera.aspect = aspect;
+        let (view, mut proj) = self.camera.view_projection(0.5, false, self.depthiness, self.focus());
+        self.camera.aspect = go_aspect;
+        if monitor {
+            // The ship is sized for the Go's tall screen, where its width is
+            // the limit. A wider window has room to show it larger.
+            let zoom = (aspect / go_aspect).clamp(1.0, MONITOR_ZOOM_MAX);
+            proj.x_axis.x *= zoom;
+            proj.y_axis.y *= zoom;
+        }
         unsafe {
             gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
             render::begin_scene(&self.program, &self.mesh); // also resets egui's GL state
@@ -650,6 +722,25 @@ impl State {
                 self.manual_pick = false;
                 self.matched_for = None;
             }
+            Some(selector::Action::Help) => self.help_open = true,
+            Some(selector::Action::DemoStart) => self.start_demo(),
+            Some(selector::Action::DemoStop) => self.stop_demo(),
+            Some(selector::Action::DemoPause) => self.demo.iter().for_each(|d| d.set_paused(true)),
+            Some(selector::Action::DemoPlay) => self.demo.iter().for_each(|d| d.set_paused(false)),
+            Some(selector::Action::DemoRestart) => self.demo.iter().for_each(|d| d.restart()),
+            Some(selector::Action::SavePassphrase) => match telemetry::save_passphrase(&self.conn.input) {
+                Ok(p) => {
+                    self.conn.input.clear();
+                    self.conn.editing = false;
+                    self.conn.error = None;
+                    if let (None, Some(addr)) = (&self.demo, &self.game_addr) {
+                        log!("telemetry: connecting with the new passphrase to {addr}");
+                        self.telemetry = telemetry::Telemetry::start_with(addr, p);
+                    }
+                }
+                Err(e) => self.conn.error = Some(e),
+            },
+            Some(selector::Action::Monitor) => self.set_monitor(!self.monitor),
             None => {}
         }
         if action_pending_ui(&self.catalog) {
@@ -682,6 +773,17 @@ impl State {
             self.dirty = true;
         }
         self.poll_telemetry();
+        if self.want_first_ship && self.catalog.busy.is_none() && !self.catalog.ships.is_empty() {
+            self.want_first_ship = false;
+            // Unless the game has already put a ship on screen.
+            if self.shown_ship.is_none() {
+                let first = self.catalog.ships.iter().find(|s| s.ctm.is_some() && s.title.eq_ignore_ascii_case(FIRST_SHIP)).cloned();
+                match first {
+                    Some(ship) => self.catalog.load(&ship),
+                    None => log!("first run: no {FIRST_SHIP} in the ship list; pick a ship from the list"),
+                }
+            }
+        }
         if let Some((ship, mesh)) = self.catalog.poll() {
             // Shield distance from the ship's size, unless --hug fixes it.
             let hug = self.hug_override.unwrap_or_else(|| ship.shield_hug());
@@ -713,10 +815,13 @@ impl State {
         if self.ship.status.alert.flashing() {
             self.dirty = true; // warning light pulsing
         }
-        if self.ship.update(dt) {
+        // A paused demo freezes the picture like a paused video: shake, hit
+        // waves and flashes hold where they are (spin and the mouse still work).
+        let frozen = self.demo.as_ref().is_some_and(|d| d.paused());
+        if !frozen && self.ship.update(dt) {
             self.dirty = true; // hit flash fading or levels easing
         }
-        if self.motion.update(dt) {
+        if !frozen && self.motion.update(dt) {
             self.dirty = true; // leaning or shaking
         }
         if let Some(ms) = self.timer.poll() {
@@ -1080,9 +1185,82 @@ impl State {
         self.ship.apply(s);
     }
 
+    /// The panel's connection line, from the telemetry link and the demo.
+    fn refresh_conn(&mut self) {
+        use telemetry::Link;
+        let link = self.telemetry.link();
+        let (green, amber, grey, red) = ([110, 220, 120], [240, 180, 70], [150, 150, 150], [255, 110, 90]);
+        let (status, color) = match (&link, self.demo.is_some()) {
+            (_, true) if self.demo.as_ref().is_some_and(|d| d.paused()) => ("Demo paused", amber),
+            (Link::Live, true) => ("Demo playing", green),
+            (_, true) => ("Starting the demo...", grey),
+            (Link::Live, false) => ("Connected to Star Citizen", green),
+            (Link::Stale, false) => ("Connected, no new data (game paused or loading)", amber),
+            (Link::Connecting | Link::Disconnected(_), false) => ("Waiting for Star Citizen", grey),
+            (Link::NoPassphrase, false) => ("Needs your telemetry passphrase", amber),
+            (Link::Rejected, false) => ("The game refused the passphrase", red),
+            (Link::Off, false) => ("Game connection off", grey),
+        };
+        self.conn.status = status.to_owned();
+        self.conn.color = color;
+        self.conn.demo_running = self.demo.is_some();
+        self.conn.demo_paused = self.demo.as_ref().is_some_and(|d| d.paused());
+        self.conn.demo_pos = self.demo.as_ref().map_or(0.0, |d| d.position());
+        self.conn.needs_passphrase = self.game_addr.is_some() && matches!(link, Link::NoPassphrase | Link::Rejected);
+    }
+
+    fn start_demo(&mut self) {
+        let (d, source) = demo::Demo::start();
+        // Replacing the game connection hangs it up.
+        self.telemetry = source;
+        self.demo = Some(d);
+        self.conn.error = None;
+        self.preview_dirty = true;
+    }
+
+    fn stop_demo(&mut self) {
+        // Hang up on the test game before stopping it, then wait for the real one.
+        self.telemetry = match &self.game_addr {
+            Some(addr) => telemetry::Telemetry::start(addr),
+            None => telemetry::Telemetry::off(),
+        };
+        self.demo = None;
+        self.preview_dirty = true;
+    }
+
+    /// Monitor mode on/off: full screen on the window's monitor, panel hidden.
+    fn set_monitor(&mut self, on: bool) {
+        if on == self.monitor {
+            return;
+        }
+        self.monitor = on;
+        self.window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+        self.preview_dirty = true;
+        log!("monitor mode {}", if on { "on" } else { "off" });
+    }
+
     fn key(&mut self, key: &Key, event_loop: &ActiveEventLoop) -> Result<()> {
         match key {
-            Key::Named(NamedKey::Escape) => event_loop.exit(),
+            Key::Named(NamedKey::Escape) => {
+                if self.help_open {
+                    self.help_open = false;
+                    self.preview_dirty = true;
+                } else if self.monitor {
+                    self.set_monitor(false);
+                } else {
+                    event_loop.exit();
+                }
+                return Ok(());
+            }
+            Key::Named(NamedKey::F1) => {
+                self.help_open = !self.help_open;
+                self.preview_dirty = true;
+                return Ok(());
+            }
+            Key::Named(NamedKey::F11) => {
+                self.set_monitor(!self.monitor);
+                return Ok(());
+            }
             Key::Named(NamedKey::ArrowUp) => self.hit_face(0),
             Key::Named(NamedKey::ArrowDown) => self.hit_face(1),
             Key::Named(NamedKey::ArrowLeft) => self.hit_face(2),
@@ -1276,7 +1454,16 @@ impl App {
         let settings = bridge.as_ref().map(|b| b.settings.clone()).unwrap_or_else(go_defaults);
 
         let t = Instant::now();
-        let cpu_mesh = load_model(&self.args.model)?;
+        // First run: no ship downloaded yet. Show a placeholder and fetch the Perseus.
+        let mut first_run = false;
+        let cpu_mesh = match load_model(&self.args.model) {
+            Ok(m) => m,
+            Err(e) => {
+                log!("no ship model yet ({e:#}): showing a placeholder and downloading the {FIRST_SHIP}");
+                first_run = true;
+                placeholder_mesh()
+            }
+        };
         log!(
             "model {}: {} vertices, {} triangles ({:?})",
             self.args.model.display(),
@@ -1293,12 +1480,21 @@ impl App {
         drop(cpu_mesh);
         let (fit_scale, scene_radius) = fit_model(&camera, &settings, &mesh, &bubble);
         log!("model extent {:?}, fit scale {:.5}", mesh.extent, fit_scale);
-        let start_label = self
-            .args
-            .model
-            .file_stem()
-            .map(|s| s.to_string_lossy().replace('_', " "))
-            .unwrap_or_default();
+        // The ship's name from the list when it's a downloaded model
+        // (their files are named by an id), else the file name.
+        let catalog = catalog::Catalog::open();
+        let start_label = if first_run {
+            format!("Downloading the {FIRST_SHIP}...")
+        } else {
+            catalog
+            .ships
+            .iter()
+            .find(|s| s.model_path().is_some_and(|p| p.file_name() == self.args.model.file_name()))
+            .map(|s| s.label())
+            .unwrap_or_else(|| {
+                self.args.model.file_stem().map(|s| s.to_string_lossy().replace('_', " ")).unwrap_or_default()
+            })
+        };
 
         let quilt = render::Quilt::new(1, 1, 1, 1)?; // replaced below
         let now = Instant::now();
@@ -1306,7 +1502,7 @@ impl App {
             painter,
             egui_ctx,
             egui_state,
-            catalog: catalog::Catalog::open(),
+            catalog,
             selector: selector::Selector { search: String::new(), current: start_label },
             preview_dirty: true,
             quilt,
@@ -1355,6 +1551,10 @@ impl App {
             match_note: String::new(),
             matched_ship: None,
             overrides: shipmatch::load_overrides(),
+            demo: None,
+            want_first_ship: first_run,
+            game_addr: (!self.args.no_telemetry).then(|| self.args.telemetry_addr.clone()),
+            conn: selector::Conn { demo_len: scenario::SECONDS, ..Default::default() },
             faces: faces::Faces::load(),
             mesh,
             program,
@@ -1380,6 +1580,8 @@ impl App {
             dirty: true,
             save_pending: self.args.save_quilt.clone(),
             preview_save_pending: self.args.save_preview.clone(),
+            monitor: false,
+            help_open: self.args.show_help,
             window_save_pending: None,
             hug_override: self.args.hug,
             window_save_at: self.args.save_window.clone().map(|p| (Instant::now() + Duration::from_secs(8), p)),
@@ -1399,6 +1601,12 @@ impl App {
         };
         st.rebuild_quilt()?;
         st.print_tuning();
+        if self.args.monitor {
+            st.set_monitor(true);
+        }
+        if self.args.demo {
+            st.start_demo();
+        }
         Ok(st)
     }
 }
