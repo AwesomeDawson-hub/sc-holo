@@ -1,4 +1,4 @@
-# Builds the download others get: dist\SC-Holo-<version>-windows.zip, holding
+# Builds the download others get: dist\SC-Holo-windows.zip, holding
 # sc-holo.exe, README.txt, NOTICE.txt, the Star Citizen SDK licence and
 # notices (the licence must travel with every copy) and THIRD-PARTY-LICENSES.txt.
 #
@@ -6,6 +6,7 @@
 # user's PC), sc-holo.local.toml (the passphrase) and sc-holo.log.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+#   gh release create v<version> dist\SC-Holo-windows.zip   (to publish)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -37,7 +38,9 @@ Copy-Item "$sdk\THIRD_PARTY_NOTICES.txt" "$out\StarCitizen-SDK-THIRD_PARTY_NOTIC
 cargo about generate -m crates\sc-holo\Cargo.toml packaging\about.hbs -o "$out\THIRD-PARTY-LICENSES.txt"
 if ($LASTEXITCODE -ne 0) { throw 'cargo about failed (a dependency may use a licence not yet accepted in about.toml)' }
 
-$zip = Join-Path $root "dist\$name.zip"
+# Fixed file name, so the README's link (releases/latest/download/SC-Holo-windows.zip)
+# always fetches the newest version. The folder inside carries the version.
+$zip = Join-Path $root "dist\SC-Holo-windows.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path $out -DestinationPath $zip
 

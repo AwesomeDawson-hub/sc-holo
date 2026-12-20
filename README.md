@@ -1,5 +1,10 @@
 # SC-Holo
 
+### [⬇ Download SC-Holo for Windows](https://github.com/AwesomeDawson-hub/sc-holo/releases/latest/download/SC-Holo-windows.zip)
+
+Unzip it, open the folder inside and double-click **`sc-holo.exe`**.
+(The green **Code → Download ZIP** button gives you the source code, not the app.)
+
 A free, unofficial companion app for **Star Citizen** that shows the ship you're flying as a live
 hologram on a **Looking Glass Go**, or on an ordinary monitor.
 
@@ -19,8 +24,9 @@ no gameplay advantage.
 
 ## Download and run
 
-1. Download the zip from [Releases](https://github.com/AwesomeDawson-hub/sc-holo/releases/latest)
-   and unzip it somewhere you can write to (Documents or the Desktop, not Program Files).
+1. [Download SC-Holo-windows.zip](https://github.com/AwesomeDawson-hub/sc-holo/releases/latest/download/SC-Holo-windows.zip)
+   (also on the [Releases](https://github.com/AwesomeDawson-hub/sc-holo/releases/latest) page) and
+   unzip it somewhere you can write to (Documents or the Desktop, not Program Files).
 2. Optional: plug in a Looking Glass Go and start
    [Looking Glass Bridge](https://lookingglassfactory.com). Without one, the ship is shown in a
    normal window; press **F11** to fill the screen.
@@ -80,5 +86,5 @@ Needs Rust (MSVC toolchain) and `protoc` on `PATH`.
 
 ```powershell
 cargo build --release -p sc-holo --bin sc-holo
-powershell -ExecutionPolicy Bypass -File scripts\package.ps1   # makes dist\SC-Holo-<version>-windows.zip
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1   # makes dist\SC-Holo-windows.zip
 ```
