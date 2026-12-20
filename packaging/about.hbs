@@ -1,0 +1,25 @@
+SC-Holo - third-party licences
+==============================
+
+sc-holo.exe is built from the open-source Rust libraries listed below. Their
+licences require these notices to accompany copies of the program. (The Star
+Citizen SDK has its own licence: see StarCitizen-SDK-LICENSE.txt.)
+
+Overview
+--------
+{{#each overview}}
+  {{{name}}}: {{count}}
+{{/each}}
+
+Licence texts
+-------------
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+Used by:
+{{#each used_by}}  {{crate.name}} {{crate.version}}
+{{/each}}
+--------------------------------------------------------------------------------
+{{{text}}}
+{{/each}}

@@ -71,7 +71,8 @@ Built with the [Star Citizen SDK](https://github.com/cig-oss/starcitizen-sdk) te
 (release sc-5.0.4) under the Star Citizen Developer Terms and Licence; the release zip includes
 that licence and the SDK's notices. No Star Citizen artwork or ship models are included in this
 repository or the download: the app fetches ship models onto each user's PC for personal display
-only. Looking Glass Bridge is a product of Looking Glass Factory and is not included.
+only. The open-source libraries compiled into the app are listed, with their licences, in
+`THIRD-PARTY-LICENSES.txt` in the zip. Looking Glass Bridge is a product of Looking Glass Factory and is not included.
 
 ## Building from source
 

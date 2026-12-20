@@ -21,5 +21,9 @@ No Star Citizen artwork or ship models are included. Ship models are
 downloaded by the app from robertsspaceindustries.com onto your own PC, for
 personal display only.
 
+sc-holo.exe also includes open-source Rust libraries (MIT, Apache-2.0 and
+other permissive licences). Their notices and licence texts are in
+THIRD-PARTY-LICENSES.txt.
+
 Looking Glass and Looking Glass Bridge are products of Looking Glass Factory,
 Inc. SC-Holo uses Bridge installed on your PC and does not include it.

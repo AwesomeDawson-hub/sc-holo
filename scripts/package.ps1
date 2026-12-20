@@ -1,6 +1,6 @@
 # Builds the download others get: dist\SC-Holo-<version>-windows.zip, holding
-# sc-holo.exe, README.txt, NOTICE.txt and the Star Citizen SDK licence and
-# notices (the licence must travel with every copy).
+# sc-holo.exe, README.txt, NOTICE.txt, the Star Citizen SDK licence and
+# notices (the licence must travel with every copy) and THIRD-PARTY-LICENSES.txt.
 #
 # Never packaged: ship models (CIG property; the app downloads them on each
 # user's PC), sc-holo.local.toml (the passphrase) and sc-holo.log.
@@ -31,6 +31,11 @@ Copy-Item packaging\README.txt, packaging\NOTICE.txt $out
 Copy-Item "$sdk\LICENSE" "$out\StarCitizen-SDK-LICENSE.txt"
 Copy-Item "$sdk\NOTICE" "$out\StarCitizen-SDK-NOTICE.txt"
 Copy-Item "$sdk\THIRD_PARTY_NOTICES.txt" "$out\StarCitizen-SDK-THIRD_PARTY_NOTICES.txt"
+
+# Licence notices for the open-source crates compiled into the exe
+# (cargo-about, configured in about.toml; install: cargo install --locked cargo-about --features cli).
+cargo about generate -m crates\sc-holo\Cargo.toml packaging\about.hbs -o "$out\THIRD-PARTY-LICENSES.txt"
+if ($LASTEXITCODE -ne 0) { throw 'cargo about failed (a dependency may use a licence not yet accepted in about.toml)' }
 
 $zip = Join-Path $root "dist\$name.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
